@@ -6,8 +6,8 @@ import { basename } from "node:path";
 import type { MenuEntry, SessionStateFile } from "./types.js";
 import { formatElapsedTime, readAllStateFiles, getOwnSessionId } from "./state.js";
 
-export function buildMenuEntries(): MenuEntry[] {
-  const allSessions = readAllStateFiles(true);
+export function buildMenuEntries(sessionsDir?: string): MenuEntry[] {
+  const allSessions = readAllStateFiles(true, sessionsDir);
   const ownPid = process.pid;
   const ownSessionId = getOwnSessionId();
 

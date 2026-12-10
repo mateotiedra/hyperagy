@@ -10,18 +10,21 @@ Updates ~/.omp/agent/session-bridge/<agy_pid>.json on:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
 import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
 
 
-def read_proc_stat(pid: int) -> tuple[str, int, int] | None:
+def read_proc_info(pid: int) -> tuple[str, str, int, int] | None:
+    """Return (comm, state, ppid, starttime) from /proc/<pid>/stat."""
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
         open_p = raw.find("(")
@@ -30,9 +33,17 @@ def read_proc_stat(pid: int) -> tuple[str, int, int] | None:
             return None
         comm = raw[open_p + 1 : close_p]
         fields = raw[close_p + 2 :].split()
-        return comm, int(fields[1]), int(fields[19])
+        return comm, fields[0], int(fields[1]), int(fields[19])
     except Exception:
         return None
+
+
+def read_proc_stat(pid: int) -> tuple[str, int, int] | None:
+    info = read_proc_info(pid)
+    if info is None:
+        return None
+    comm, _state, ppid, start = info
+    return comm, ppid, start
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -40,13 +51,16 @@ def is_pid_alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except Exception:
         return False
+    info = read_proc_info(pid)
+    if info is not None and info[1] in ("Z", "X"):
+        return False
+    return True
 
 
 def find_agy_process() -> tuple[int, int] | None:
@@ -55,10 +69,10 @@ def find_agy_process() -> tuple[int, int] | None:
     for _ in range(16):
         if pid <= 1:
             return None
-        info = read_proc_stat(pid)
+        info = read_proc_info(pid)
         if not info:
             return None
-        comm, ppid, start = info
+        comm, _state, ppid, start = info
         if comm == "agy":
             return pid, start
         if ppid <= 1 or ppid == pid:
@@ -77,23 +91,48 @@ def find_existing_bridge_for_window(sock: str, win_id: int) -> tuple[int, int | 
             pid = int(p.stem)
         except ValueError:
             continue
-        if pid <= 1 or not is_pid_alive(pid):
+        if not is_pid_alive(pid):
             continue
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             continue
+        if data.get("pid") != pid:
+            continue
         if data.get("kittySocketPath") != sock or data.get("kittyWindowId") != win_id:
             continue
         stored_start = data.get("startTime")
         if stored_start is not None:
-            info = read_proc_stat(pid)
-            if info is not None and info[2] != stored_start:
+            info = read_proc_info(pid)
+            if info is not None and info[3] != stored_start:
                 continue
         updated = str(data.get("updatedAt") or "")
         if best is None or updated > best[0]:
             best = (updated, pid, stored_start if isinstance(stored_start, int) else None)
     return (best[1], best[2]) if best is not None else None
+
+
+@contextmanager
+def lock_session_file(pid: int) -> Iterator[None]:
+    """Serialize read-modify-write updates for a session bridge file."""
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = SESSIONS_DIR / f".{pid}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def write_json_atomic(state_path: Path, record: dict[str, Any]) -> None:
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        os.replace(tmp, state_path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def query_kitty_focused(socket_path: str, window_id: int) -> bool | None:
@@ -102,7 +141,7 @@ def query_kitty_focused(socket_path: str, window_id: int) -> bool | None:
             ["kitty", "@", "--to", socket_path, "ls", "--match", f"id:{window_id}"],
             capture_output=True,
             text=True,
-            timeout=0.5,
+            timeout=0.8,
         )
         if proc.returncode != 0:
             return None
@@ -156,73 +195,72 @@ def main() -> None:
         emit_ok(event)
         return
 
-    agy_pid, agy_start = agy_proc
-    state_path = SESSIONS_DIR / f"{agy_pid}.json"
-
-    prev: dict[str, Any] = {}
-    try:
-        if state_path.exists():
-            prev = json.loads(state_path.read_text(encoding="utf-8"))
-    except Exception:
-        prev = {}
-
-    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-    new_state = prev.get("state", "idle")
-    waiting_since = prev.get("waitingSince")
-    wait_reason = prev.get("agyWaitReason")
-
-    if event == "PreToolUse":
-        new_state = "waiting"
-        waiting_since = now_iso
-        wait_reason = "ask_question"
-    elif event == "PostToolUse":
-        new_state = "working"
-        waiting_since = None
-        wait_reason = None
-    elif event == "Stop":
-        focused = query_kitty_focused(sock, win_id)
-        if focused is True:
-            new_state = "idle"
-            waiting_since = None
-            wait_reason = None
-        else:
-            new_state = "waiting"
-            if prev.get("state") != "waiting" or not waiting_since:
-                waiting_since = now_iso
-            wait_reason = "completion"
-    else:
+    if event not in ("PreToolUse", "PostToolUse", "Stop"):
         emit_ok(event)
         return
 
-    cwd = payload.get("cwd") or prev.get("cwd") or os.getcwd()
-    home = str(Path.home())
-    default_name = "✦ ~" if cwd == home else f"✦ {os.path.basename(cwd) or cwd}"
-    conv_id = payload.get("conversationId") or ""
-
-    record: dict[str, Any] = {
-        "pid": agy_pid,
-        "sessionName": prev.get("sessionName") or default_name,
-        "kittyWindowId": win_id,
-        "kittySocketPath": sock,
-        "kittyPid": kitty_pid,
-        "state": new_state,
-        "cwd": cwd,
-        "updatedAt": now_iso,
-        "sessionId": conv_id[:8] if conv_id else prev.get("sessionId") or f"agy-{agy_pid}",
-    }
-    if agy_start is not None:
-        record["startTime"] = agy_start
-    if new_state == "waiting" and waiting_since:
-        record["waitingSince"] = waiting_since
-    if wait_reason:
-        record["agyWaitReason"] = wait_reason
+    agy_pid, agy_start = agy_proc
+    state_path = SESSIONS_DIR / f"{agy_pid}.json"
 
     try:
-        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
-        os.replace(tmp, state_path)
+        with lock_session_file(agy_pid):
+            prev: dict[str, Any] = {}
+            try:
+                if state_path.exists():
+                    prev = json.loads(state_path.read_text(encoding="utf-8"))
+            except Exception:
+                prev = {}
+
+            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+            new_state = prev.get("state", "idle")
+            waiting_since = prev.get("waitingSince")
+            wait_reason = prev.get("agyWaitReason")
+
+            if event == "PreToolUse":
+                new_state = "waiting"
+                waiting_since = now_iso
+                wait_reason = "ask_question"
+            elif event == "PostToolUse":
+                new_state = "working"
+                waiting_since = None
+                wait_reason = None
+            elif event == "Stop":
+                focused = query_kitty_focused(sock, win_id)
+                if focused is False:
+                    new_state = "waiting"
+                    if prev.get("state") != "waiting" or not waiting_since:
+                        waiting_since = now_iso
+                    wait_reason = "completion"
+                else:
+                    new_state = "idle"
+                    waiting_since = None
+                    wait_reason = None
+
+            cwd = payload.get("cwd") or prev.get("cwd") or os.getcwd()
+            home = str(Path.home())
+            default_name = "✦ ~" if cwd == home else f"✦ {os.path.basename(cwd) or cwd}"
+            conv_id = payload.get("conversationId") or ""
+
+            record: dict[str, Any] = {
+                "pid": agy_pid,
+                "sessionName": prev.get("sessionName") or default_name,
+                "kittyWindowId": win_id,
+                "kittySocketPath": sock,
+                "kittyPid": kitty_pid,
+                "state": new_state,
+                "cwd": cwd,
+                "updatedAt": now_iso,
+                "sessionId": conv_id[:8] if conv_id else prev.get("sessionId") or f"agy-{agy_pid}",
+            }
+            if agy_start is not None:
+                record["startTime"] = agy_start
+            if new_state == "waiting" and waiting_since:
+                record["waitingSince"] = waiting_since
+            if wait_reason:
+                record["agyWaitReason"] = wait_reason
+
+            write_json_atomic(state_path, record)
     except Exception:
         pass
 

@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -20,7 +21,9 @@ def _load_module(name: str, rel_path: str):
 
 
 hook_mod = _load_module("session_bridge_hook", "agy/session-bridge-hook.py")
+statusline_mod = _load_module("session_bridge_statusline", "agy/statusline.py")
 switcher_mod = _load_module("session_bridge_switcher", "kitty/session-bridge-switcher.py")
+watcher_mod = _load_module("session_bridge_watcher", "kitty/session_bridge_watcher.py")
 
 
 class TestSessionBridgeHookAndConfig(unittest.TestCase):
@@ -133,6 +136,476 @@ class TestSessionBridgeSwitcher(unittest.TestCase):
                 [e["sessionName"] for e in entries],
                 ["waiting-proj", "working-proj", "idle-proj"],
             )
+
+    def test_load_sessions_prunes_zombie_and_acknowledges_completion_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            zombie_pid = 2001
+            (tmp_dir / f"{zombie_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": zombie_pid,
+                        "kittyWindowId": 2,
+                        "kittySocketPath": "unix:/tmp/kitty-1",
+                        "kittyPid": 999,
+                        "state": "waiting",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tmp_dir / f".{zombie_pid}.lock").write_text("", encoding="utf-8")
+
+            comp_pid = 2002
+            (tmp_dir / f"{comp_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": comp_pid,
+                        "sessionName": "✦ done",
+                        "kittyWindowId": 3,
+                        "kittySocketPath": "unix:/tmp/kitty-1",
+                        "kittyPid": 999,
+                        "state": "waiting",
+                        "waitingSince": "2026-12-10T12:00:00Z",
+                        "agyWaitReason": "completion",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ask_pid = 2003
+            (tmp_dir / f"{ask_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": ask_pid,
+                        "sessionName": "✦ ask",
+                        "kittyWindowId": 4,
+                        "kittySocketPath": "unix:/tmp/kitty-1",
+                        "kittyPid": 999,
+                        "state": "waiting",
+                        "waitingSince": "2026-12-10T12:00:00Z",
+                        "agyWaitReason": "ask_question",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            omp_pid = 2004
+            (tmp_dir / f"{omp_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": omp_pid,
+                        "sessionName": "omp-session",
+                        "kittyWindowId": 5,
+                        "kittySocketPath": "unix:/tmp/kitty-1",
+                        "kittyPid": 999,
+                        "state": "waiting",
+                        "waitingSince": "2026-12-10T12:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def fake_proc_info(pid: int):
+                if pid == zombie_pid:
+                    return ("agy", "Z", 1, 100)
+                return ("agy", "S", 1, 200)
+
+            with (
+                patch.object(switcher_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(switcher_mod.os, "kill", return_value=None),
+                patch.object(switcher_mod, "read_proc_info", side_effect=fake_proc_info),
+            ):
+                entries = switcher_mod.load_sessions(active_win_id=10, active_kitty_pid=999)
+
+            self.assertFalse((tmp_dir / f"{zombie_pid}.json").exists())
+            self.assertFalse((tmp_dir / f".{zombie_pid}.lock").exists())
+            self.assertEqual(len(entries), 3)
+
+            self.assertTrue(switcher_mod.acknowledge_agy_completion({"pid": comp_pid}, sessions_dir=tmp_dir))
+            comp_after = json.loads((tmp_dir / f"{comp_pid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(comp_after["state"], "idle")
+            self.assertNotIn("waitingSince", comp_after)
+            self.assertNotIn("agyWaitReason", comp_after)
+
+            self.assertFalse(switcher_mod.acknowledge_agy_completion({"pid": ask_pid}, sessions_dir=tmp_dir))
+            self.assertFalse(switcher_mod.acknowledge_agy_completion({"pid": omp_pid}, sessions_dir=tmp_dir))
+            self.assertEqual(
+                json.loads((tmp_dir / f"{ask_pid}.json").read_text(encoding="utf-8"))["state"],
+                "waiting",
+            )
+            self.assertEqual(
+                json.loads((tmp_dir / f"{omp_pid}.json").read_text(encoding="utf-8"))["state"],
+                "waiting",
+            )
+
+
+class TestStatuslineSessionBridge(unittest.TestCase):
+    def _env(self, win_id: int = 4, sock: str = "unix:/tmp/kitty-10", kpid: int = 10) -> dict[str, str]:
+        return {
+            "KITTY_WINDOW_ID": str(win_id),
+            "KITTY_LISTEN_ON": sock,
+            "KITTY_PID": str(kpid),
+        }
+
+    def test_unknown_kitty_focus_does_not_mark_waiting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            agy_pid = 4242
+            (tmp_dir / f"{agy_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": agy_pid,
+                        "kittyWindowId": 4,
+                        "kittySocketPath": "unix:/tmp/kitty-10",
+                        "kittyPid": 10,
+                        "state": "working",
+                        "startTime": 12345,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch.dict(os.environ, self._env(), clear=False),
+                patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(statusline_mod, "find_agy_process", return_value=(agy_pid, 12345)),
+                patch.object(statusline_mod, "query_kitty_focused", return_value=None),
+                patch.object(statusline_mod, "is_pid_alive", return_value=True),
+                patch.object(statusline_mod, "read_proc_info", return_value=("agy", "S", 1, 12345)),
+            ):
+                counts = statusline_mod.sync_session_bridge({"agent_state": "idle", "cwd": "/tmp"})
+
+            self.assertEqual(counts, (0, 0, 1))
+            saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["state"], "idle")
+            self.assertNotIn("agyWaitReason", saved)
+
+    def test_cancelled_ask_question_clears_when_focused_and_downgrades_when_unfocused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            agy_pid = 4243
+            state_path = tmp_dir / f"{agy_pid}.json"
+            base = {
+                "pid": agy_pid,
+                "kittyWindowId": 4,
+                "kittySocketPath": "unix:/tmp/kitty-10",
+                "kittyPid": 10,
+                "state": "waiting",
+                "waitingSince": "2026-12-10T12:00:00Z",
+                "agyWaitReason": "ask_question",
+                "startTime": 12345,
+            }
+
+            # Unfocused idle after ask_question -> remains waiting, downgraded to completion
+            state_path.write_text(json.dumps(base), encoding="utf-8")
+            with (
+                patch.dict(os.environ, self._env(), clear=False),
+                patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(statusline_mod, "find_agy_process", return_value=(agy_pid, 12345)),
+                patch.object(statusline_mod, "query_kitty_focused", return_value=False),
+                patch.object(statusline_mod, "is_pid_alive", return_value=True),
+                patch.object(statusline_mod, "read_proc_info", return_value=("agy", "S", 1, 12345)),
+            ):
+                counts = statusline_mod.sync_session_bridge({"agent_state": "idle", "cwd": "/tmp"})
+            self.assertEqual(counts, (1, 0, 1))
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["state"], "waiting")
+            self.assertEqual(saved["agyWaitReason"], "completion")
+
+            # Focused idle after ask_question -> cleared to idle
+            state_path.write_text(json.dumps(base), encoding="utf-8")
+            with (
+                patch.dict(os.environ, self._env(), clear=False),
+                patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(statusline_mod, "find_agy_process", return_value=(agy_pid, 12345)),
+                patch.object(statusline_mod, "query_kitty_focused", return_value=True),
+                patch.object(statusline_mod, "is_pid_alive", return_value=True),
+                patch.object(statusline_mod, "read_proc_info", return_value=("agy", "S", 1, 12345)),
+            ):
+                counts = statusline_mod.sync_session_bridge({"agent_state": "idle", "cwd": "/tmp"})
+            self.assertEqual(counts, (0, 0, 1))
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["state"], "idle")
+
+    def test_zombie_pruned_and_reparented_fallback_and_temp_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            live_pid = 4244
+            zombie_pid = 4245
+            (tmp_dir / f"{live_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": live_pid,
+                        "kittyWindowId": 4,
+                        "kittySocketPath": "unix:/tmp/kitty-10",
+                        "kittyPid": 10,
+                        "state": "waiting",
+                        "agyWaitReason": "completion",
+                        "updatedAt": "2026-12-10T12:00:00Z",
+                        "startTime": 555,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tmp_dir / f"{zombie_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": zombie_pid,
+                        "kittyWindowId": 9,
+                        "kittySocketPath": "unix:/tmp/kitty-10",
+                        "kittyPid": 10,
+                        "state": "waiting",
+                        "startTime": 666,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tmp_dir / f".{zombie_pid}.lock").write_text("", encoding="utf-8")
+
+            def fake_proc_info(pid: int):
+                if pid == zombie_pid:
+                    return ("agy", "Z", 1, 666)
+                if pid == live_pid:
+                    return ("agy", "S", 1, 555)
+                return None
+
+            with (
+                patch.dict(os.environ, self._env(), clear=False),
+                patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(statusline_mod, "find_agy_process", return_value=None),
+                patch.object(statusline_mod, "query_kitty_focused", return_value=True),
+                patch.object(statusline_mod.os, "kill", return_value=None),
+                patch.object(statusline_mod, "read_proc_info", side_effect=fake_proc_info),
+            ):
+                counts = statusline_mod.sync_session_bridge({"agent_state": "idle", "cwd": "/tmp"})
+
+            self.assertEqual(counts, (0, 0, 1))
+            self.assertFalse((tmp_dir / f"{zombie_pid}.json").exists())
+            self.assertFalse((tmp_dir / f".{zombie_pid}.lock").exists())
+            self.assertEqual(
+                json.loads((tmp_dir / f"{live_pid}.json").read_text(encoding="utf-8"))["state"],
+                "idle",
+            )
+
+            # write_json_atomic cleans up unique temp file if os.replace fails
+            target = tmp_dir / "4244.json"
+            with (
+                patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(statusline_mod.os, "replace", side_effect=OSError("disk full")),
+            ):
+                with self.assertRaises(OSError):
+                    statusline_mod.write_json_atomic(target, {"pid": 4244, "state": "idle"})
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+
+
+class TestHookStopAndZombie(unittest.TestCase):
+    def test_stop_hook_focus_states(self) -> None:
+        env = {
+            "KITTY_WINDOW_ID": "4",
+            "KITTY_LISTEN_ON": "unix:/tmp/kitty-10",
+            "KITTY_PID": "10",
+        }
+        for focused, expected_state, expected_reason in (
+            (None, "idle", None),
+            (True, "idle", None),
+            (False, "waiting", "completion"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                agy_pid = 5150
+                stdin_payload = json.dumps({"hookEventName": "Stop", "cwd": "/tmp"})
+                buf = io.StringIO()
+                with (
+                    patch.dict(os.environ, env, clear=False),
+                    patch.object(hook_mod, "SESSIONS_DIR", tmp_dir),
+                    patch.object(hook_mod, "find_agy_process", return_value=(agy_pid, 777)),
+                    patch.object(hook_mod, "query_kitty_focused", return_value=focused),
+                    patch.object(hook_mod, "read_proc_info", return_value=("agy", "S", 1, 777)),
+                    patch.object(hook_mod.sys, "stdin", io.StringIO(stdin_payload)),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    hook_mod.main()
+
+                self.assertEqual(buf.getvalue(), "{}\n")
+                saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["state"], expected_state)
+                self.assertEqual(saved.get("agyWaitReason"), expected_reason)
+
+    def test_find_existing_bridge_ignores_zombies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            zombie_pid = 5151
+            (tmp_dir / f"{zombie_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": zombie_pid,
+                        "kittyWindowId": 4,
+                        "kittySocketPath": "unix:/tmp/kitty-10",
+                        "kittyPid": 10,
+                        "state": "waiting",
+                        "startTime": 888,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(hook_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(hook_mod.os, "kill", return_value=None),
+                patch.object(hook_mod, "read_proc_info", return_value=("agy", "Z", 1, 888)),
+            ):
+                self.assertIsNone(hook_mod.find_existing_bridge_for_window("unix:/tmp/kitty-10", 4))
+
+
+class TestKittySessionBridgeWatcher(unittest.TestCase):
+    def test_on_focus_change_acknowledges_only_agy_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            kpid = os.getpid()
+            comp_pid, ask_pid, input_pid, omp_pid = 6001, 6002, 6003, 6004
+            for pid, reason in (
+                (comp_pid, "completion"),
+                (ask_pid, "ask_question"),
+                (input_pid, "input"),
+                (omp_pid, None),
+            ):
+                rec = {
+                    "pid": pid,
+                    "kittyWindowId": 7,
+                    "kittySocketPath": f"unix:/tmp/kitty-{kpid}",
+                    "kittyPid": kpid,
+                    "state": "waiting",
+                    "waitingSince": "2026-12-10T12:00:00Z",
+                    "startTime": 100,
+                }
+                if reason:
+                    rec["agyWaitReason"] = reason
+                (tmp_dir / f"{pid}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+            win = type("Win", (), {"id": 7})()
+            with (
+                patch.object(watcher_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(watcher_mod, "is_pid_alive", return_value=True),
+                patch.object(watcher_mod, "read_proc_info", return_value=("proc", "S", 1, 100)),
+            ):
+                # focused=False is a no-op
+                watcher_mod.on_focus_change(None, win, {"focused": False})
+                self.assertEqual(
+                    json.loads((tmp_dir / f"{comp_pid}.json").read_text(encoding="utf-8"))["state"],
+                    "waiting",
+                )
+                # focused=True clears only completion wait
+                watcher_mod.on_focus_change(None, win, {"focused": True})
+
+            comp_after = json.loads((tmp_dir / f"{comp_pid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(comp_after["state"], "idle")
+            self.assertNotIn("waitingSince", comp_after)
+            self.assertNotIn("agyWaitReason", comp_after)
+
+            for pid in (ask_pid, input_pid, omp_pid):
+                self.assertEqual(
+                    json.loads((tmp_dir / f"{pid}.json").read_text(encoding="utf-8"))["state"],
+                    "waiting",
+                )
+
+    def test_on_close_and_reap_stale_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            kpid = os.getpid()
+            closed_pid, other_live_pid, zombie_pid, reused_pid = 7001, 7002, 7003, 7004
+            (tmp_dir / f"{closed_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": closed_pid,
+                        "kittyWindowId": 8,
+                        "kittyPid": kpid,
+                        "state": "waiting",
+                        "startTime": 100,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tmp_dir / f"{other_live_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": other_live_pid,
+                        "kittyWindowId": 9,
+                        "kittyPid": kpid,
+                        "state": "working",
+                        "startTime": 200,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tmp_dir / f"{zombie_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": zombie_pid,
+                        "kittyWindowId": 10,
+                        "kittyPid": kpid,
+                        "state": "waiting",
+                        "startTime": 300,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tmp_dir / f".{zombie_pid}.lock").write_text("", encoding="utf-8")
+            (tmp_dir / f"{reused_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": reused_pid,
+                        "kittyWindowId": 11,
+                        "kittyPid": kpid,
+                        "state": "waiting",
+                        "startTime": 400,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (tmp_dir / "7005.json").write_text("{corrupt", encoding="utf-8")
+
+            def fake_kill(pid: int, _sig: int) -> None:
+                if pid not in (closed_pid, other_live_pid, zombie_pid, reused_pid):
+                    raise ProcessLookupError()
+
+            def fake_proc_info(pid: int):
+                if pid == closed_pid:
+                    return ("agy", "S", 1, 100)
+                if pid == other_live_pid:
+                    return ("agy", "S", 1, 200)
+                if pid == zombie_pid:
+                    return ("agy", "Z", 1, 300)
+                if pid == reused_pid:
+                    return ("bash", "S", 1, 999)
+                return None
+
+            scheduled: list[tuple] = []
+            win = type("Win", (), {"id": 8})()
+            with (
+                patch.object(watcher_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(watcher_mod.os, "kill", side_effect=fake_kill),
+                patch.object(watcher_mod, "read_proc_info", side_effect=fake_proc_info),
+                patch.object(watcher_mod, "add_timer", side_effect=lambda cb, d, r: scheduled.append((cb, d, r)) or 1),
+            ):
+                watcher_mod.on_close(None, win, {})
+
+            self.assertFalse((tmp_dir / f"{closed_pid}.json").exists())
+            self.assertFalse((tmp_dir / f"{zombie_pid}.json").exists())
+            self.assertFalse((tmp_dir / f".{zombie_pid}.lock").exists())
+            self.assertFalse((tmp_dir / f"{reused_pid}.json").exists())
+            self.assertFalse((tmp_dir / "7005.json").exists())
+            self.assertTrue((tmp_dir / f"{other_live_pid}.json").exists())
+            self.assertEqual(len(scheduled), 1)
+            self.assertEqual(scheduled[0][1:], (watcher_mod._CLOSE_RECHECK_DELAY_S, False))
+
+    def test_on_load_arms_single_timer_per_boss(self) -> None:
+        class FakeBoss:
+            active_window = None
+
+        boss = FakeBoss()
+        calls: list[tuple] = []
+        with patch.object(watcher_mod, "add_timer", side_effect=lambda cb, d, r: calls.append((cb, d, r)) or 1):
+            watcher_mod.on_load(boss, {})
+            watcher_mod.on_load(boss, {})
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][2])
 
 
 if __name__ == "__main__":

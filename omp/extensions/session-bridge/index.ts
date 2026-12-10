@@ -11,11 +11,11 @@
  */
 
 import { basename, join } from "node:path";
-import { watch } from "node:fs";
+import { mkdirSync, watch } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { SessionState, SessionStateFile } from "./types.js";
+import type { MenuEntry, SessionState, SessionStateFile } from "./types.js";
 import { writeStateFile, removeStateFile, readAllStateFiles } from "./state.js";
 import { buildMenuEntries } from "./menu.js";
 import { captureKittyEnv, focusKittyWindow, queryKittyWindowFocused } from "./kitty.js";
@@ -24,6 +24,9 @@ const WIDGET_KEY = "session-bridge";
 const SESSIONS_DIR = join(homedir(), ".omp", "agent", "session-bridge");
 const FOCUS_POLL_MS = 1_000;
 const FOCUS_CONFIRM_MS = 100;
+const DEBOUNCE_MS = 250;
+const SWEEP_INTERVAL_MS = 5_000;
+const WORKING_WATCHDOG_MS = 30_000;
 
 /** Emoji per session state. */
 const STATE_ICON: Record<SessionState, string> = {
@@ -32,11 +35,26 @@ const STATE_ICON: Record<SessionState, string> = {
   idle: "💤",
 };
 
-/** Debounced widget re-render trigger - coalesces rapid fs.watch events. */
-let _debounceTimer: (() => void) | null = null;
-
 /** Only the process's root session may publish its PID-scoped bridge state. */
 let _rootSessionRegistered = false;
+
+export interface BridgeDeps {
+  sessionsDir: string;
+  sweepIntervalMs: number;
+  debounceMs: number;
+  focusPollMs: number;
+  focusConfirmMs: number;
+  workingWatchdogMs: number;
+  captureKittyEnv: typeof captureKittyEnv;
+  queryKittyWindowFocused: typeof queryKittyWindowFocused;
+  focusKittyWindow: typeof focusKittyWindow;
+  readAllStateFiles: (cleanupStale?: boolean) => SessionStateFile[];
+  writeStateFile: (state: SessionStateFile) => void;
+  removeStateFile: (pid: number) => void;
+  buildMenuEntries: () => MenuEntry[];
+  watchDir: typeof watch;
+  registerProcessHandlers: boolean;
+}
 
 export function stateForToolLifecycle(event: {
   type: "tool_call" | "tool_result";
@@ -46,20 +64,43 @@ export function stateForToolLifecycle(event: {
   return event.type === "tool_call" ? "waiting" : "working";
 }
 
-export default function sessionBridgeExtension(pi: ExtensionAPI): void {
-  // OMP rebinds extension factories into in-process subagent sessions. They
-  // share this PID and would otherwise overwrite the root session's state when
-  // their own agent loop ends.
-  if (process.argv.includes("--no-session") || _rootSessionRegistered) return;
-  _rootSessionRegistered = true;
+function unrefHandle(handle: unknown): void {
+  if (handle && typeof handle === "object" && "unref" in handle) {
+    const fn = (handle as { unref?: () => void }).unref;
+    if (typeof fn === "function") fn.call(handle);
+  }
+}
+
+export function registerSessionBridge(pi: ExtensionAPI, overrides: Partial<BridgeDeps> = {}): void {
+  const sessionsDir = overrides.sessionsDir ?? SESSIONS_DIR;
+  const sweepIntervalMs = overrides.sweepIntervalMs ?? SWEEP_INTERVAL_MS;
+  const debounceMs = overrides.debounceMs ?? DEBOUNCE_MS;
+  const focusPollMs = overrides.focusPollMs ?? FOCUS_POLL_MS;
+  const focusConfirmMs = overrides.focusConfirmMs ?? FOCUS_CONFIRM_MS;
+  const workingWatchdogMs = overrides.workingWatchdogMs ?? WORKING_WATCHDOG_MS;
+  const captureKittyEnvImpl = overrides.captureKittyEnv ?? captureKittyEnv;
+  const queryKittyWindowFocusedImpl = overrides.queryKittyWindowFocused ?? queryKittyWindowFocused;
+  const focusKittyWindowImpl = overrides.focusKittyWindow ?? focusKittyWindow;
+  const readAllStateFilesImpl =
+    overrides.readAllStateFiles ?? ((cleanupStale = true) => readAllStateFiles(cleanupStale, sessionsDir));
+  const writeStateFileImpl = overrides.writeStateFile ?? ((state: SessionStateFile) => writeStateFile(state, sessionsDir));
+  const removeStateFileImpl = overrides.removeStateFile ?? ((pid: number) => removeStateFile(pid, sessionsDir));
+  const buildMenuEntriesImpl = overrides.buildMenuEntries ?? (() => buildMenuEntries(sessionsDir));
+  const watchDirImpl = overrides.watchDir ?? watch;
+  const registerProcessHandlers = overrides.registerProcessHandlers ?? true;
 
   // In-memory state
   let lastCtx: ExtensionContext | null = null;
-  let kittyEnv = captureKittyEnv();
+  let kittyEnv = captureKittyEnvImpl();
   let currentState: SessionState = "idle";
   let waitingSince: string | null = null;
+  let waitingAckOnFocus = false;
+  let stateSeq = 0;
   let focusPollGeneration = 0;
   let watcher: FSWatcher | null = null;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let sweepTimer: ReturnType<typeof setInterval> | null = null;
+  let lastRenderedSignature: string | null = null;
 
   // Helpers
 
@@ -103,7 +144,7 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
     }
 
     try {
-      writeStateFile(file);
+      writeStateFileImpl(file);
     } catch { /* non-fatal: next state change retries */ }
     refreshWidget();
   }
@@ -119,18 +160,29 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
     state: SessionState,
     options: { acknowledgeOnFocus?: boolean } = {},
   ): void {
+    stateSeq++;
     const enteringWaiting = state === "waiting" && currentState !== "waiting";
+    let shouldArmFocusPoll = false;
     if (state === "waiting") {
-      if (enteringWaiting) waitingSince = new Date().toISOString();
-      if (options.acknowledgeOnFocus === false) focusPollGeneration++;
+      if (enteringWaiting || !waitingSince) {
+        waitingSince = new Date().toISOString();
+      }
+      if (options.acknowledgeOnFocus === false) {
+        waitingAckOnFocus = false;
+        focusPollGeneration++;
+      } else if (!waitingAckOnFocus) {
+        waitingAckOnFocus = true;
+        shouldArmFocusPoll = true;
+      }
     } else {
       waitingSince = null;
+      waitingAckOnFocus = false;
       focusPollGeneration++;
     }
     currentState = state;
     if (state === "working") armWorkingWatchdog();
     persist();
-    if (enteringWaiting && options.acknowledgeOnFocus !== false) {
+    if (shouldArmFocusPoll) {
       const generation = ++focusPollGeneration;
       armWaitingFocusPoll(generation);
     }
@@ -141,9 +193,17 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
     if (!kittyEnv) return;
     const { socketPath, windowId } = kittyEnv;
     let focusedConfirmations = 0;
+    const scheduleNext = (delay: number): void => {
+      if (lastCtx?.setTimeout) {
+        lastCtx.setTimeout(() => { void check(); }, delay);
+      } else {
+        const timer = globalThis.setTimeout(() => { void check(); }, delay);
+        unrefHandle(timer);
+      }
+    };
     const check = async (): Promise<void> => {
       if (generation !== focusPollGeneration || currentState !== "waiting") return;
-      const focused = await queryKittyWindowFocused(
+      const focused = await queryKittyWindowFocusedImpl(
         (command, args, options) => pi.exec(command, args, options),
         socketPath,
         windowId,
@@ -158,10 +218,23 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
       } else {
         focusedConfirmations = 0;
       }
-      const delay = focused === true ? FOCUS_CONFIRM_MS : FOCUS_POLL_MS;
-      lastCtx?.setTimeout(() => { void check(); }, delay);
+      const delay = focused === true ? focusConfirmMs : focusPollMs;
+      scheduleNext(delay);
     };
     void check();
+  }
+
+  /** Resolve a completed turn: only mark "waiting" when the Kitty pane is confirmed unfocused. */
+  async function handleCompletion(): Promise<void> {
+    if (!kittyEnv) return;
+    const seq = stateSeq;
+    const focused = await queryKittyWindowFocusedImpl(
+      (command, args, options) => pi.exec(command, args, options),
+      kittyEnv.socketPath,
+      kittyEnv.windowId,
+    );
+    if (seq !== stateSeq) return;
+    setState(focused === false ? "waiting" : "idle");
   }
 
   /**
@@ -170,7 +243,6 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
    * completion waiting once the context is quiet. The isIdle/pending gates keep
    * long turns (and queued follow-ups) correctly marked as working.
    */
-  const WORKING_WATCHDOG_MS = 30_000;
   let _watchdogArmed = false;
   function armWorkingWatchdog(): void {
     if (_watchdogArmed || !lastCtx?.setTimeout) return;
@@ -183,32 +255,39 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
           armWorkingWatchdog(); // still genuinely busy - keep watching
           return;
         }
-        setState("waiting");
+        void handleCompletion();
       } catch { /* contained */ }
     };
-    lastCtx.setTimeout(check, WORKING_WATCHDOG_MS);
+    lastCtx.setTimeout(check, workingWatchdogMs);
   }
 
+  function computeCounts(files: SessionStateFile[]): { waiting: number; working: number; total: number } | null {
+    if (files.length === 0) return null;
+    return {
+      waiting: files.filter((f) => f.state === "waiting").length,
+      working: files.filter((f) => f.state === "working").length,
+      total: files.length,
+    };
+  }
+
+  function formatSignature(counts: { waiting: number; working: number; total: number } | null): string {
+    return counts ? `${counts.waiting}:${counts.working}:${counts.total}` : "none";
+  }
 
   /**
    * Rebuild the below-editor widget: "<w> waiting . <working>/<open>", right-aligned.
    * The waiting segment renders in the theme's accent color; it is omitted at zero,
    * and the widget is removed when there is nothing to show.
    */
-  function refreshWidget(): void {
+  function refreshWidget(prefetchedFiles?: SessionStateFile[]): void {
     if (!lastCtx?.ui?.setWidget) return;
     try {
       let counts: { waiting: number; working: number; total: number } | null = null;
       if (kittyEnv) {
-        const files = readAllStateFiles(true);
-        if (files.length > 0) {
-          counts = {
-            waiting: files.filter((f) => f.state === "waiting").length,
-            working: files.filter((f) => f.state === "working").length,
-            total: files.length,
-          };
-        }
+        const files = prefetchedFiles ?? readAllStateFilesImpl(true);
+        counts = computeCounts(files);
       }
+      lastRenderedSignature = formatSignature(counts);
 
       // Component form so render(width) can right-pad and theme.fg can color
       // the waiting segment at render time (theme can change between refreshes).
@@ -236,12 +315,27 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
 
   /** Coalesce fs.watch bursts into one debounced widget refresh (~250ms). */
   function scheduleRefresh(): void {
-    if (_debounceTimer) return;
-    _debounceTimer = () => {
-      _debounceTimer = null;
+    if (debounceTimer) return;
+    debounceTimer = globalThis.setTimeout(() => {
+      debounceTimer = null;
       try { refreshWidget(); } catch { /* contained */ }
-    };
-    lastCtx?.setTimeout(_debounceTimer, 250);
+    }, debounceMs);
+    unrefHandle(debounceTimer);
+  }
+
+  function closeWatcherAndTimers(): void {
+    if (watcher) {
+      try { watcher.close(); } catch { /* ignore */ }
+      watcher = null;
+    }
+    if (debounceTimer) {
+      globalThis.clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (sweepTimer) {
+      globalThis.clearInterval(sweepTimer);
+      sweepTimer = null;
+    }
   }
 
   // Shared sheesh menu logic (used by /sheesh command and ctrl+space)
@@ -259,7 +353,7 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
     // the latest session name (from /rename) is reflected immediately.
     persist();
 
-    const entries = buildMenuEntries().filter((e) => !e.isSelf);
+    const entries = buildMenuEntriesImpl().filter((e) => !e.isSelf);
 
     if (entries.length === 0) {
       ctx.ui.notify("No other omp sessions found.", "info");
@@ -294,7 +388,7 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
 
     // Wrap, don't detach: ExtensionAPI.exec reads `this.cwd`, so an unbound
     // reference would throw "undefined is not an object (evaluating 'this.cwd')".
-    const result = await focusKittyWindow(
+    const result = await focusKittyWindowImpl(
       (command, args, options) => pi.exec(command, args, options),
       selected.kittySocketPath,
       selected.kittyWindowId,
@@ -320,7 +414,7 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       if (kittyEnv) persist();
 
-      const waiting = buildMenuEntries().filter((entry) => entry.state === "waiting");
+      const waiting = buildMenuEntriesImpl().filter((entry) => entry.state === "waiting");
       refreshWidget();
 
       if (waiting.length === 0) {
@@ -348,21 +442,36 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
   // session_start: initialize state and capture Kitty env
   pi.on("session_start", async (_event, ctx) => {
     lastCtx = ctx;
-    kittyEnv = captureKittyEnv();
+    closeWatcherAndTimers();
+    kittyEnv = captureKittyEnvImpl();
 
     if (!kittyEnv) {
       // Not running in Kitty - extension is dormant
+      refreshWidget();
       return;
     }
 
-    // Watch the sessions directory so this session's widget re-renders
-    // when OTHER omp sessions write their state files.
+    // Ensure directory exists before watching so fs.watch always binds on fresh setups.
     try {
-      watcher = watch(SESSIONS_DIR, scheduleRefresh);
+      mkdirSync(sessionsDir, { recursive: true });
+      watcher = watchDirImpl(sessionsDir, scheduleRefresh);
+      watcher.on?.("error", () => { /* keep periodic sweep alive */ });
+      unrefHandle(watcher);
     } catch {
-      // fs.watch may fail before the directory exists - non-critical,
-      // the widget still re-renders on local interactions.
+      // fs.watch may still fail on unusual filesystems; periodic sweep below handles updates.
     }
+
+    sweepTimer = globalThis.setInterval(() => {
+      if (!kittyEnv) return;
+      try {
+        const files = readAllStateFilesImpl(true);
+        const nextSig = formatSignature(computeCounts(files));
+        if (nextSig !== lastRenderedSignature) {
+          refreshWidget(files);
+        }
+      } catch { /* contained */ }
+    }, sweepIntervalMs);
+    unrefHandle(sweepTimer);
 
     // Write initial idle state and refresh widget
     setState("idle");
@@ -394,7 +503,7 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
   pi.on("agent_end", async (event, ctx) => {
     if (!kittyEnv || event.willContinue) return;
     lastCtx = ctx;
-    setState("waiting");
+    await handleCompletion();
   });
 
   // input: submitted interactive input is a fallback completion acknowledgement.
@@ -406,15 +515,11 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
   // Cleanup on process exit
 
   function cleanup(): void {
-    // Close the sessions directory watcher
-    if (watcher) {
-      try { watcher.close(); } catch { /* ignore */ }
-      watcher = null;
-    }
-    // Clear debounce timer
-    _debounceTimer = null;
+    closeWatcherAndTimers();
+    focusPollGeneration++;
+    waitingAckOnFocus = false;
     if (kittyEnv) {
-      removeStateFile(process.pid);
+      removeStateFileImpl(process.pid);
     }
     refreshWidget();
   }
@@ -423,13 +528,24 @@ export default function sessionBridgeExtension(pi: ExtensionAPI): void {
     cleanup();
   });
 
-  process.on("exit", cleanup);
+  if (registerProcessHandlers) {
+    process.on("exit", cleanup);
 
-  // Also try to clean up on SIGTERM/SIGINT
-  ["SIGTERM", "SIGINT", "SIGHUP"].forEach((signal) => {
-    process.on(signal, () => {
-      cleanup();
-      process.exit(0);
+    // Also try to clean up on SIGTERM/SIGINT
+    ["SIGTERM", "SIGINT", "SIGHUP"].forEach((signal) => {
+      process.on(signal, () => {
+        cleanup();
+        process.exit(0);
+      });
     });
-  });
+  }
+}
+
+export default function sessionBridgeExtension(pi: ExtensionAPI): void {
+  // OMP rebinds extension factories into in-process subagent sessions. They
+  // share this PID and would otherwise overwrite the root session's state when
+  // their own agent loop ends.
+  if (process.argv.includes("--no-session") || _rootSessionRegistered) return;
+  _rootSessionRegistered = true;
+  registerSessionBridge(pi);
 }

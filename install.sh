@@ -11,10 +11,11 @@ echo "Installing hyperagy from $REPO_DIR..."
 
 mkdir -p "$KITTY_DIR" "$AGY_DIR"
 
-# 1. Symlink Kitty kitten, overlay switcher, and config snippet
+# 1. Symlink Kitty kitten, overlay switcher, watcher, and config snippet
 ln -sfn "$REPO_DIR/kitty/app_shortcut.py" "$KITTY_DIR/app_shortcut.py"
 ln -sfn "$REPO_DIR/kitty/effort_overlay.py" "$KITTY_DIR/effort_overlay.py"
 ln -sfn "$REPO_DIR/kitty/session-bridge-switcher.py" "$KITTY_DIR/session-bridge-switcher.py"
+ln -sfn "$REPO_DIR/kitty/session_bridge_watcher.py" "$KITTY_DIR/session_bridge_watcher.py"
 ln -sfn "$REPO_DIR/kitty/hyperagy.conf" "$KITTY_DIR/hyperagy.conf"
 chmod +x "$REPO_DIR/kitty/session-bridge-switcher.py"
 

@@ -7,6 +7,9 @@ Launched via:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
 import json
 import os
 import shutil
@@ -14,34 +17,105 @@ import subprocess
 import sys
 import termios
 import tty
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
 STATE_ORDER = {"waiting": 0, "working": 1, "idle": 2}
 STATE_ICON = {"waiting": "🔔", "working": "🚀", "idle": "💤"}
 
 
-def read_start_time(pid: int) -> int | None:
+def read_proc_info(pid: int) -> tuple[str, str, int, int] | None:
+    """Return (comm, state, ppid, starttime) from /proc/<pid>/stat."""
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        open_p = raw.find("(")
         close_p = raw.rfind(")")
-        if close_p < 0:
+        if open_p < 0 or close_p < 0:
             return None
-        return int(raw[close_p + 2 :].split()[19])
+        comm = raw[open_p + 1 : close_p]
+        fields = raw[close_p + 2 :].split()
+        return comm, fields[0], int(fields[1]), int(fields[19])
     except Exception:
         return None
 
 
+def read_start_time(pid: int) -> int | None:
+    info = read_proc_info(pid)
+    return info[3] if info is not None else None
+
+
 def is_pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    except Exception:
+        return False
+    info = read_proc_info(pid)
+    if info is not None and info[1] in ("Z", "X"):
+        return False
+    return True
+
+
+def _unlink_session_files(state_path: Path, pid: int | None = None) -> None:
+    state_path.unlink(missing_ok=True)
+    if pid is not None:
+        (state_path.parent / f".{pid}.lock").unlink(missing_ok=True)
+
+
+@contextmanager
+def _lock_session_file(sessions_dir: Path, pid: int) -> Iterator[None]:
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = sessions_dir / f".{pid}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _write_json_atomic(state_path: Path, record: dict[str, Any]) -> None:
+    tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        os.replace(tmp, state_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def acknowledge_agy_completion(target: dict[str, Any], sessions_dir: Path | None = None) -> bool:
+    """Clear an agy completion wait on disk right after jumping to its Kitty pane."""
+    pid = target.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    base_dir = sessions_dir or SESSIONS_DIR
+    state_path = base_dir / f"{pid}.json"
+    if not state_path.exists():
+        return False
+    try:
+        with _lock_session_file(base_dir, pid):
+            if not state_path.exists():
+                return False
+            latest = json.loads(state_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(latest, dict)
+                or latest.get("pid") != pid
+                or latest.get("state") != "waiting"
+                or latest.get("agyWaitReason") != "completion"
+            ):
+                return False
+            latest["state"] = "idle"
+            latest.pop("waitingSince", None)
+            latest.pop("agyWaitReason", None)
+            latest["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            _write_json_atomic(state_path, latest)
+            return True
     except Exception:
         return False
 
@@ -78,24 +152,31 @@ def load_sessions(
         except ValueError:
             continue
         if pid <= 1:
-            p.unlink(missing_ok=True)
+            _unlink_session_files(p, pid)
             continue
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            p.unlink(missing_ok=True)
+        except FileNotFoundError:
             continue
-        if not isinstance(data.get("pid"), int) or data.get("pid") <= 1:
-            p.unlink(missing_ok=True)
+        except Exception:
+            _unlink_session_files(p, pid)
+            continue
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("pid"), int)
+            or data.get("pid") != pid
+            or not isinstance(data.get("state"), str)
+        ):
+            _unlink_session_files(p, pid)
             continue
         if not is_pid_alive(pid):
-            p.unlink(missing_ok=True)
+            _unlink_session_files(p, pid)
             continue
         stored_start = data.get("startTime")
         if stored_start is not None:
             actual_start = read_start_time(pid)
             if actual_start is not None and actual_start != stored_start:
-                p.unlink(missing_ok=True)
+                _unlink_session_files(p, pid)
                 continue
         same_win = active_win_id is not None and data.get("kittyWindowId") == active_win_id
         if same_win:
@@ -196,10 +277,12 @@ def main() -> None:
     win_id = target.get("kittyWindowId")
     target_kpid = target.get("kittyPid")
     if sock and win_id is not None:
-        subprocess.run(
+        proc = subprocess.run(
             ["kitty", "@", "--to", str(sock), "focus-window", "--match", f"id:{win_id}"],
             check=False,
         )
+        if proc.returncode == 0:
+            acknowledge_agy_completion(target)
     if target_kpid and target_kpid != active_kitty_pid and shutil.which("hyprctl"):
         subprocess.run(
             ["hyprctl", "dispatch", "focuswindow", f"pid:{target_kpid}"],

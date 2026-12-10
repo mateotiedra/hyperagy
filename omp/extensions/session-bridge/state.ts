@@ -47,33 +47,67 @@ function getOwnStartTime(): number | null {
 }
 
 /** Get the file path for a given PID. */
-export function getStateFilePath(pid: number): string {
-  return join(SESSIONS_DIR, `${pid}.json`);
+export function getStateFilePath(pid: number, sessionsDir: string = SESSIONS_DIR): string {
+  return join(sessionsDir, `${pid}.json`);
+}
+
+function unlinkBestEffort(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    // Ignore deletion failures - file may already be gone
+  }
+}
+
+function removeSessionFiles(pid: number, sessionsDir: string): void {
+  unlinkBestEffort(getStateFilePath(pid, sessionsDir));
+  unlinkBestEffort(join(sessionsDir, `.${pid}.lock`));
 }
 
 /** Write the current session state to ~/.omp/agent/session-bridge/<pid>.json (atomic: .tmp then rename). */
-export function writeStateFile(state: SessionStateFile): void {
-  mkdirSync(SESSIONS_DIR, { recursive: true });
+export function writeStateFile(state: SessionStateFile, sessionsDir: string = SESSIONS_DIR): void {
+  mkdirSync(sessionsDir, { recursive: true });
 
   // Attach per-process identity fields (generated once) for PID-reuse detection
   state.sessionId = getSessionId();
   state.startTime = getOwnStartTime() ?? undefined;
 
-  const path = getStateFilePath(state.pid);
-  const tmp = path + ".tmp";
-  writeFileSync(tmp, JSON.stringify(state, null, 2), "utf-8");
-  renameSync(tmp, path);
+  const path = getStateFilePath(state.pid, sessionsDir);
+  const nonce = Math.random().toString(16).slice(2, 6);
+  const tmp = `${path}.${process.pid}.${Date.now()}.${nonce}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(state, null, 2), "utf-8");
+    renameSync(tmp, path);
+  } catch (err) {
+    unlinkBestEffort(tmp);
+    throw err;
+  }
 }
 
 /** Remove the state file for a given PID. */
-export function removeStateFile(pid: number): void {
-  const path = getStateFilePath(pid);
+export function removeStateFile(pid: number, sessionsDir: string = SESSIONS_DIR): void {
+  removeSessionFiles(pid, sessionsDir);
+}
+
+/**
+ * Read the process state and start time from /proc/<pid>/stat.
+ * Returns null if /proc is unavailable.
+ */
+export function getProcessStat(pid: number): { state: string; startTime: number } | null {
   try {
-    if (existsSync(path)) {
-      unlinkSync(path);
-    }
+    const stat = readFileRaw(`/proc/${pid}/stat`, "utf-8");
+    // The comm field (field 2) is in parentheses and may contain spaces.
+    // Find the closing paren, then split the remaining fields.
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const fields = stat.substring(closeParen + 2).split(" ");
+    // state is field 3 (fields[0]); starttime is field 22 (fields[19]).
+    const state = fields[0];
+    const startTime = parseInt(fields[19], 10);
+    if (!state || isNaN(startTime)) return null;
+    return { state, startTime };
   } catch {
-    // Silently ignore deletion failures - file may already be gone
+    return null; // /proc unavailable or permission denied
   }
 }
 
@@ -84,33 +118,26 @@ export function removeStateFile(pid: number): void {
  * doesn't match the actual process at that PID, the file is stale.
  */
 export function getProcessStartTime(pid: number): number | null {
-  try {
-    const stat = readFileRaw(`/proc/${pid}/stat`, "utf-8");
-    // The comm field (field 2) is in parentheses and may contain spaces.
-    // Find the closing paren, then split the remaining fields.
-    const closeParen = stat.lastIndexOf(")");
-    if (closeParen < 0) return null;
-    const fields = stat.substring(closeParen + 2).split(" ");
-    // starttime is the 22nd field in /proc/pid/stat (1-indexed).
-    // After removing the comm field (fields[0..18] are 0-indexed),
-    // starttime is at index 19.
-    const startTime = parseInt(fields[19], 10);
-    return isNaN(startTime) ? null : startTime;
-  } catch {
-    return null; // /proc unavailable or permission denied
-  }
+  return getProcessStat(pid)?.startTime ?? null;
 }
 
-/** Check if a process with the given PID is still alive. */
+/** Check if a process with the given PID is still alive (rejecting PID <= 1 and Z/X zombies). */
 export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
     // Sending signal 0 does not actually send a signal - it just checks
     // if the process exists and we have permission to signal it.
     process.kill(pid, 0);
-    return true;
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EPERM") {
+      return false;
+    }
+  }
+  const procStat = getProcessStat(pid);
+  if (procStat && (procStat.state === "Z" || procStat.state === "X")) {
     return false;
   }
+  return true;
 }
 
 /**
@@ -118,40 +145,58 @@ export function isPidAlive(pid: number): boolean {
  * Skips files whose PID is no longer alive, and optionally deletes them.
  * Returns parsed SessionStateFile objects, sorted by state priority.
  */
-export function readAllStateFiles(cleanupStale: boolean = true): SessionStateFile[] {
-  if (!existsSync(SESSIONS_DIR)) return [];
+export function readAllStateFiles(
+  cleanupStale: boolean = true,
+  sessionsDir: string = SESSIONS_DIR,
+): SessionStateFile[] {
+  if (!existsSync(sessionsDir)) return [];
 
-  const files = readdirSync(SESSIONS_DIR).filter((f) => extname(f) === ".json");
+  const files = readdirSync(sessionsDir).filter((f) => extname(f) === ".json");
   const results: SessionStateFile[] = [];
 
   for (const file of files) {
     const pid = parseInt(basename(file, ".json"), 10);
-    if (isNaN(pid)) continue;
+    if (!Number.isInteger(pid) || `${pid}` !== basename(file, ".json")) continue;
 
-    const path = join(SESSIONS_DIR, file);
+    const path = join(sessionsDir, file);
+    if (pid <= 1) {
+      if (cleanupStale) removeSessionFiles(pid, sessionsDir);
+      continue;
+    }
 
     // Read and parse first - need the data before we can validate identity
     let parsed: SessionStateFile | null = null;
     try {
       const raw = readFileSync(path, "utf-8");
-      parsed = JSON.parse(raw) as SessionStateFile;
-      if (typeof parsed.pid !== "number" || typeof parsed.state !== "string") {
-        parsed = null; // invalid
+      const candidate = JSON.parse(raw) as Partial<SessionStateFile> | null;
+      if (
+        candidate !== null &&
+        typeof candidate === "object" &&
+        typeof candidate.pid === "number" &&
+        candidate.pid > 1 &&
+        candidate.pid === pid &&
+        typeof candidate.state === "string"
+      ) {
+        parsed = candidate as SessionStateFile;
       }
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        continue;
+      }
       // Corrupt file - delete and skip
-      if (cleanupStale) {
-        try { unlinkSync(path); } catch { /* ignore */ }
-      }
+      if (cleanupStale) removeSessionFiles(pid, sessionsDir);
+      continue;
+    }
+
+    if (!parsed) {
+      if (cleanupStale) removeSessionFiles(pid, sessionsDir);
       continue;
     }
 
     // Stale detection:
-    // Phase 1: PID aliveness check
+    // Phase 1: PID aliveness check (including zombie/dead /proc state)
     if (!isPidAlive(pid)) {
-      if (cleanupStale) {
-        try { unlinkSync(path); } catch { /* ignore */ }
-      }
+      if (cleanupStale) removeSessionFiles(pid, sessionsDir);
       continue;
     }
 
@@ -159,12 +204,10 @@ export function readAllStateFiles(cleanupStale: boolean = true): SessionStateFil
     // If the stored startTime doesn't match the actual process at this PID,
     // the PID was reused and this state file belongs to a dead session.
     if (parsed.startTime != null) {
-      const actualStartTime = getProcessStartTime(pid);
-      if (actualStartTime !== null && actualStartTime !== parsed.startTime) {
+      const procStat = getProcessStat(pid);
+      if (procStat !== null && procStat.startTime !== parsed.startTime) {
         // PID was reused - stale file
-        if (cleanupStale) {
-          try { unlinkSync(path); } catch { /* ignore */ }
-        }
+        if (cleanupStale) removeSessionFiles(pid, sessionsDir);
         continue;
       }
     }
