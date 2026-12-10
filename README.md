@@ -1,1 +1,160 @@
-# hyperagy
+<div align="center">
+
+# ✦ hyperagy
+
+**A Kitty-powered customization suite for [Antigravity CLI (`agy`)](https://antigravity.google).**  
+*Prompt-preserving keybindings, instant thinking-level cycling, dark-sakura styling, and multi-session switching.*
+
+[![Kitty](https://img.shields.io/badge/kitty-0.40%2B-8a63d2?style=flat-square&logo=gnometerminal&logoColor=white)](https://sw.kovidgoyal.net/kitty/)
+[![Antigravity CLI](https://img.shields.io/badge/agy-Antigravity%20CLI-c47a9b?style=flat-square)](https://antigravity.google)
+[![Python](https://img.shields.io/badge/python-3.10%2B-b8a0d8?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Platform](https://img.shields.io/badge/platform-Linux-a5c2b0?style=flat-square&logo=linux&logoColor=white)](#requirements)
+[![License](https://img.shields.io/badge/license-MIT-e8dce8?style=flat-square)](LICENSE)
+
+</div>
+
+---
+
+```text
+──────────────────────────────────────────────────────────────────────────────────────
+> refactor the auth middleware without breaking existing sessions
+──────────────────────────────────────────────────────────────────────────────────────
+[plan]  ─12%──────────────────────|──────────────────────1M─   Gemini 4 Neon (high)
+✦ Auth Refactor > 📁 …/hyperagy ⎇ main +2 ?1  ⚡1                 1 waiting · 2/4
+```
+
+## Why `hyperagy`?
+
+`agy` is fast in the terminal, but a few daily workflows take extra friction out of the box—typing `/model` or `/effort high` while mid-draft, cycling through execution modes just to toggle `plan`, or hunting across Kitty tabs for the agent waiting on your input.
+
+`hyperagy` wraps `agy` directly inside **Kitty's in-process Python API** (zero subprocess latency) to give you:
+
+- **Prompt-preserving shortcuts** — Trigger `/model`, `/clear`, or `/effort` *even when you already have a multi-line draft typed*. Your draft is stashed from Kitty's screen buffer, cleared safely, and restored via bracketed paste once the command finishes.
+- **One-key thinking-level cycling** — Press `Shift+Tab` to cycle reasoning effort (`low → medium → high → xhigh → low` on Neon/Hydrogen; `low → medium → high → low` on Carbon/Claude) with optimistic rapid-press handling.
+- **Instant `plan` mode toggle** — Press `Ctrl+P` to jump straight into `[plan]` mode without losing your draft; press `Ctrl+P` again to return to your previous mode.
+- **Dark-Sakura 2-line status bar** — Full-width dynamic context bar (color-coded by usage), mode badge, active model & thinking level, git status (`+staged ?untracked`), active subagent count, and live cross-window session counters.
+- **Live session switcher** — Press `Ctrl+Space` from anywhere in Kitty to jump straight to any active `agy` (or `omp`) session, sorted by `waiting → working → idle`.
+- **Zero interference outside `agy`** — Every shortcut checks the foreground process and passes the original key through untouched in `zsh`, `vim`, `tmux`, or when an `agy` overlay is already open.
+
+---
+
+## Default Shortcuts
+
+| Shortcut | Action in `agy` | Outside `agy` / In Overlay |
+| :--- | :--- | :--- |
+| **`Alt + M`** | Open `/model` picker *(stashes & restores draft)* | Normal `Alt+M` |
+| **`Ctrl + P`** | Toggle `[plan]` mode *(remembers previous mode)* | Normal `Ctrl+P` |
+| **`Shift + Tab`** | Cycle thinking level (`/effort <next>`) *(stashes & restores draft)* | Normal `Shift+Tab` |
+| **`Ctrl + L`** | Run `/clear` *(stashes & restores draft)* | Normal `Ctrl+L` |
+| **`Ctrl + Space`** | Open Kitty overlay switcher for all live sessions | Same (global Kitty overlay) |
+
+---
+
+## Requirements
+
+- **Linux** with [Kitty](https://sw.kovidgoyal.net/kitty/) (`allow_remote_control yes` + `listen_on unix:/tmp/kitty-{kitty_pid}`)
+- **Python 3.10+** (standard library only — zero external dependencies)
+- **Antigravity CLI (`agy`)**
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/mateotiedra/hyperagy.git
+cd hyperagy
+./install.sh
+```
+
+`install.sh` is idempotent and:
+1. Symlinks the Kitty kitten, session switcher, and `hyperagy.conf` into `~/.config/kitty/`.
+2. Appends `include hyperagy.conf` to `~/.config/kitty/kitty.conf` (if not already present).
+3. Symlinks `statusline.py` and `session-bridge-hook.py` into `~/.gemini/antigravity-cli/`.
+4. Reloads all running Kitty instances via `kitten @ load-config`.
+
+### Enable the Dark-Sakura Status Line
+
+Add the following to `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "~/.gemini/antigravity-cli/statusline.py"
+  }
+}
+```
+
+Then restart `agy` (or run `/statusline enable`).
+
+---
+
+## Extending: Add Your Own Shortcuts in One Line
+
+`kitty/app_shortcut.py` is a general, parameterized Kitty kitten. Adding a new shortcut only takes **one line** in [`kitty/hyperagy.conf`](kitty/hyperagy.conf):
+
+```conf
+map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
+```
+
+| Parameter | Description |
+| :--- | :--- |
+| `apps` | Comma-separated foreground executable names (e.g. `agy` or `agy,omp`) |
+| `fallback_key` | Key forwarded normally when none of `apps` is in the foreground |
+| `mode` | Action mode (see table below) |
+| `payload` | Command, text, mode name, or key chords |
+
+### Supported Modes
+
+| Mode | Behavior | Example |
+| :--- | :--- | :--- |
+| `stash-cmd` | Stash draft → clear prompt → run payload + `Enter` → restore draft | `map alt+m kitten app_shortcut.py agy alt+m stash-cmd /model` |
+| `cmd` | Inject payload + `Enter` directly | `map alt+u kitten app_shortcut.py agy alt+u cmd /usage` |
+| `agy-mode` | Step `Shift+Tab` to target mode (or toggle back if already active) | `map ctrl+p kitten app_shortcut.py agy ctrl+p agy-mode plan` |
+| `agy-cycle-effort` | Cycle thinking level via `/effort <next>` (with draft stash) | `map shift+tab kitten app_shortcut.py agy shift+tab agy-cycle-effort` |
+| `text` | Inject text without pressing `Enter` | `map alt+g kitten app_shortcut.py agy alt+g text /goal` |
+| `key` | Send one or more key chords via Kitty's `send_key` | `map alt+k kitten app_shortcut.py agy alt+k key ctrl+l` |
+
+---
+
+## How It Works
+
+- **In-process Kitty kitten (`@result_handler(no_ui=True)`)** — Runs directly inside Kitty's boss process with sub-millisecond latency instead of spawning a shell/Python process per keypress.
+- **Screen-buffer prompt stashing** — Reads `agy`'s prompt box from `window.as_text()` (skipping trailing blank terminal rows and ignoring dim ANSI placeholder text), clears safely using `down` + `ctrl+e` + `\x7f` (never `Ctrl+D`), watches via `kitty.fast_data_types.add_timer` until the overlay closes, and restores multi-line drafts with `window.paste_text()` (bracketed paste, no accidental submit).
+- **Persistent state on `boss`** — Because Kitty executes custom `.py` kittens in a fresh globals dict on every keypress, pending stash timers, previous modes, and optimistic effort state are stored per-window on `boss`.
+- **Session bridge** — `statusline.py` and `session-bridge-hook.py` publish live session metadata (`waiting`, `working`, `idle`, Kitty window ID & socket) to `~/.omp/agent/session-bridge/<pid>.json`, powering both the status bar counter and the `Ctrl+Space` overlay switcher.
+
+---
+
+## Repository Structure
+
+```text
+hyperagy/
+├── kitty/
+│   ├── app_shortcut.py             # Parameterized in-process Kitty kitten for agy shortcuts
+│   ├── hyperagy.conf               # Kitty keybinding snippet (included from kitty.conf)
+│   └── session-bridge-switcher.py  # Ctrl+Space overlay to jump between live sessions
+├── agy/
+│   ├── statusline.py               # Dark-Sakura 2-line status bar + session-bridge publisher
+│   └── session-bridge-hook.py      # Hook handler for waiting/working/idle session states
+├── tests/
+│   └── test_app_shortcut.py        # Stdlib unittest suite for prompt, status & effort logic
+├── install.sh                      # Idempotent symlink installer + live Kitty reload
+└── LICENSE                         # MIT
+```
+
+---
+
+## Development & Tests
+
+Run the unit test suite (no external dependencies required):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+---
+
+## License
+
+[MIT](LICENSE) © Mateo Tiedra

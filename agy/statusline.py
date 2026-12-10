@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""
+Antigravity CLI (agy) custom status line + omp session-bridge integration.
+
+- Mirrors the user's omp dark-sakura status line layout:
+    Left:  session_name > path  git(branch +staged ?untracked)  subagents
+    Right: context bar (─5%───|───1M─)  thinking-icon + model  mode  vim-mode
+    Line 2 (right-aligned): <N> waiting · <working>/<total>
+- Publishes this agy session to ~/.omp/agent/session-bridge/<pid>.json so both
+  omp (/sheesh, widget) and agy share live inter-session awareness across Kitty.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
+
+# Terminal Pink ASCII background palette (#c47a9b + #b8a0d8)
+RESET = "\033[0m"
+DIM = "\033[2m"
+BOLD = "\033[1m"
+
+C_ACCENT = "\033[38;2;216;143;176m"    # #d88fb0 lifted terminal pink (waiting)
+C_PINK = "\033[38;2;196;122;155m"      # #c47a9b exact ASCII tint (model, ctx)
+C_ROSE = "\033[38;2;216;163;188m"      # #d8a3bc soft tint (title, vim)
+C_MAUVE = "\033[38;2;184;160;216m"     # #b8a0d8 exact ASCII tint2 (mode, git, path)
+C_BLUE = "\033[38;2;184;160;216m"      # #b8a0d8 exact ASCII tint2 (path)
+C_GREEN = "\033[38;2;165;194;176m"     # #a5c2b0 muted sage (git staged)
+C_PEACH = "\033[38;2;216;156;148m"     # #d89c94 dusty rose-peach (warn / untracked)
+C_RED = "\033[38;2;216;104;132m"       # #d86884 deep dusty crimson (high ctx)
+C_TEXT = "\033[38;2;232;220;232m"      # #e8dce8 lavender-white foreground
+C_MUTED = "\033[38;2;125;107;132m"     # #7d6b84 muted plum
+C_BAR_EMPTY = "\033[38;2;79;68;88m"    # #4f4458 subtle bar track
+
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+EFFORT_ICONS = {
+    "none": "◌",
+    "minimal": "◌",
+    "low": "○",
+    "medium": "◐",
+    "high": "●",
+    "xhigh": "◉",
+    "max": "◉",
+}
+
+
+def visible_len(s: str) -> int:
+    clean = ANSI_RE.sub("", s)
+    width = 0
+    for ch in clean:
+        eaw = unicodedata.east_asian_width(ch)
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if eaw in ("W", "F") else 1
+    return width
+
+
+def read_proc_stat(pid: int) -> tuple[str, int, int] | None:
+    """Return (comm, ppid, starttime) from /proc/<pid>/stat."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        open_p = raw.find("(")
+        close_p = raw.rfind(")")
+        if open_p < 0 or close_p < 0:
+            return None
+        comm = raw[open_p + 1 : close_p]
+        fields = raw[close_p + 2 :].split()
+        ppid = int(fields[1])
+        starttime = int(fields[19])
+        return comm, ppid, starttime
+    except Exception:
+        return None
+
+
+def find_agy_process() -> tuple[int, int] | None:
+    """Walk up PPID chain to find the enclosing `agy` process (never PID <= 1)."""
+    pid = os.getppid()
+    for _ in range(16):
+        if pid <= 1:
+            return None
+        info = read_proc_stat(pid)
+        if not info:
+            return None
+        comm, ppid, start = info
+        if comm == "agy":
+            return pid, start
+        if ppid <= 1 or ppid == pid:
+            return None
+        pid = ppid
+    return None
+
+
+def is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def capture_kitty_env() -> tuple[int, str, int] | None:
+    wid = os.environ.get("KITTY_WINDOW_ID")
+    sock = os.environ.get("KITTY_LISTEN_ON")
+    kpid = os.environ.get("KITTY_PID")
+    if not wid or not sock or not kpid:
+        return None
+    try:
+        return int(wid), sock, int(kpid)
+    except ValueError:
+        return None
+
+
+def query_kitty_focused(socket_path: str, window_id: int) -> bool | None:
+    try:
+        proc = subprocess.run(
+            ["kitty", "@", "--to", socket_path, "ls", "--match", f"id:{window_id}"],
+            capture_output=True,
+            text=True,
+            timeout=0.4,
+        )
+        if proc.returncode != 0:
+            return None
+        os_windows = json.loads(proc.stdout)
+        for osw in os_windows:
+            for tab in osw.get("tabs", []):
+                for win in tab.get("windows", []):
+                    if win.get("id") == window_id:
+                        chain = [
+                            osw.get("is_focused"),
+                            tab.get("is_focused"),
+                            win.get("is_focused"),
+                        ]
+                        if any(v is False for v in chain):
+                            return False
+                        return True if all(v is True for v in chain) else None
+    except Exception:
+        return None
+    return None
+
+
+def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
+    """
+    Update ~/.omp/agent/session-bridge/<agy_pid>.json and return
+    (waiting_count, working_count, total_count) across all live sessions.
+    """
+    kitty = capture_kitty_env()
+    if not kitty:
+        return None
+
+    win_id, sock, kpid = kitty
+    agy_proc = find_agy_process()
+    if agy_proc is not None:
+        agy_pid, agy_start = agy_proc
+        state_path = SESSIONS_DIR / f"{agy_pid}.json"
+
+        prev: dict[str, Any] = {}
+        try:
+            if state_path.exists():
+                prev = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev = {}
+
+        prev_state = prev.get("state", "idle")
+        prev_waiting_since = prev.get("waitingSince")
+        prev_wait_reason = prev.get("agyWaitReason")
+
+        agent_state = str(payload.get("agent_state") or "idle")
+        tool_confirm = bool(payload.get("tool_confirmation_pending"))
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        new_state = prev_state
+        waiting_since = prev_waiting_since
+        wait_reason = prev_wait_reason
+
+        if tool_confirm or agent_state == "reviewing":
+            new_state = "waiting"
+            wait_reason = "input"
+            if prev_state != "waiting" or not waiting_since:
+                waiting_since = now_iso
+        elif agent_state in ("working", "tool_use"):
+            # Preserve hook-marked ask_question waiting state while tool_use is active
+            if prev_state == "waiting" and prev_wait_reason == "ask_question" and agent_state == "tool_use":
+                new_state = "waiting"
+            else:
+                new_state = "working"
+                waiting_since = None
+                wait_reason = None
+        elif agent_state in ("idle", "error"):
+            if prev_state == "working":
+                focused = query_kitty_focused(sock, win_id)
+                if focused is True:
+                    new_state = "idle"
+                    waiting_since = None
+                    wait_reason = None
+                else:
+                    new_state = "waiting"
+                    waiting_since = now_iso
+                    wait_reason = "completion"
+            elif prev_state == "waiting":
+                if prev_wait_reason == "input":
+                    # Confirmation resolved and returned to idle
+                    new_state = "idle"
+                    waiting_since = None
+                    wait_reason = None
+                else:
+                    focused = query_kitty_focused(sock, win_id)
+                    if focused is True:
+                        new_state = "idle"
+                        waiting_since = None
+                        wait_reason = None
+            else:
+                new_state = "idle"
+                waiting_since = None
+                wait_reason = None
+
+        cwd = payload.get("cwd") or (payload.get("workspace") or {}).get("current_dir") or os.getcwd()
+        title = (payload.get("conversation_title") or "").strip()
+        if title:
+            session_name = f"✦ {title}"
+        else:
+            home = str(Path.home())
+            session_name = "✦ ~" if cwd == home else f"✦ {os.path.basename(cwd) or cwd}"
+
+        conv_id = payload.get("conversation_id") or payload.get("session_id") or ""
+        record: dict[str, Any] = {
+            "pid": agy_pid,
+            "sessionName": session_name,
+            "kittyWindowId": win_id,
+            "kittySocketPath": sock,
+            "kittyPid": kpid,
+            "state": new_state,
+            "cwd": cwd,
+            "updatedAt": now_iso,
+            "sessionId": conv_id[:8] if conv_id else prev.get("sessionId") or f"agy-{agy_pid}",
+            "startTime": agy_start,
+        }
+        if new_state == "waiting" and waiting_since:
+            record["waitingSince"] = waiting_since
+        if wait_reason:
+            record["agyWaitReason"] = wait_reason
+
+        try:
+            SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+            os.replace(tmp, state_path)
+        except Exception:
+            pass
+
+    # Count all live sessions (omp + agy) and clean stale files
+    waiting = 0
+    working = 0
+    total = 0
+    try:
+        for p in SESSIONS_DIR.glob("*.json"):
+            try:
+                pid = int(p.stem)
+            except ValueError:
+                continue
+            if pid <= 1:
+                p.unlink(missing_ok=True)
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                st = data.get("state")
+                if not isinstance(data.get("pid"), int) or data.get("pid") <= 1 or not isinstance(st, str):
+                    p.unlink(missing_ok=True)
+                    continue
+            except Exception:
+                p.unlink(missing_ok=True)
+                continue
+
+            if not is_pid_alive(pid):
+                p.unlink(missing_ok=True)
+                continue
+
+            stored_start = data.get("startTime")
+            if stored_start is not None:
+                info = read_proc_stat(pid)
+                if info is not None and info[2] != stored_start:
+                    p.unlink(missing_ok=True)
+                    continue
+
+            total += 1
+            if st == "waiting":
+                waiting += 1
+            elif st == "working":
+                working += 1
+    except Exception:
+        return None
+
+    return (waiting, working, total) if total > 0 else None
+
+
+def abbrev_path(path: str, max_len: int = 16) -> str:
+    home = str(Path.home())
+    if path == home:
+        p = "~"
+    elif path.startswith(home + "/"):
+        p = "~" + path[len(home) :]
+    else:
+        p = path
+    if len(p) <= max_len:
+        return p
+    parts = [x for x in p.split("/") if x]
+    if len(parts) <= 1:
+        return "…" + p[-(max_len - 1) :]
+    prefix = "~/" if p.startswith("~/") else "/"
+    if p.startswith("~/"):
+        parts = parts[1:]
+    # Abbreviate parent dirs to first char
+    short_parents = [part[0] for part in parts[:-1]]
+    candidate = prefix + "/".join(short_parents + [parts[-1]])
+    if len(candidate) <= max_len:
+        return candidate
+    tail = parts[-1]
+    if len(tail) >= max_len:
+        return "…" + tail[-(max_len - 1) :]
+    return "…/" + tail
+
+
+def get_git_segment(cwd: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", cwd, "status", "--porcelain=v1", "-b"],
+            capture_output=True,
+            text=True,
+            timeout=0.3,
+        )
+        if proc.returncode != 0:
+            return ""
+        lines = proc.stdout.splitlines()
+        if not lines:
+            return ""
+        head = lines[0]
+        branch = ""
+        if head.startswith("## "):
+            b = head[3:].split("...")[0].strip()
+            if b.startswith("No commits yet on "):
+                b = b[len("No commits yet on ") :]
+            elif b.startswith("HEAD (no branch)"):
+                b = "detached"
+            branch = b
+        staged = 0
+        untracked = 0
+        for ln in lines[1:]:
+            if ln.startswith("??"):
+                untracked += 1
+            elif len(ln) >= 2 and ln[0] not in (" ", "?"):
+                staged += 1
+        parts = [f"{C_MAUVE}⎇ {branch}{RESET}"] if branch else []
+        if staged:
+            parts.append(f"{C_GREEN}+{staged}{RESET}")
+        if untracked:
+            parts.append(f"{C_PEACH}?{untracked}{RESET}")
+        return " ".join(parts)
+    except Exception:
+        return ""
+
+
+def format_tokens(n: int) -> str:
+    if n >= 1_000_000:
+        # Handle 1048576 (1MiB) as 1M, 2097152 as 2M, etc.
+        val = round(n / 1_000_000, 1)
+        if abs(val - round(val)) < 0.06:
+            return f"{int(round(val))}M"
+        return f"{val:.1f}M"
+    if n >= 1_000:
+        return f"{round(n / 1_000)}k"
+    return str(n)
+
+
+def build_context_bar(ctx: dict[str, Any] | None, bar_len: int = 15) -> str:
+    if not ctx:
+        return ""
+    pct = ctx.get("used_percentage")
+    size = ctx.get("context_window_size") or 0
+    if pct is None and size:
+        used = (ctx.get("total_input_tokens") or 0) + (ctx.get("total_output_tokens") or 0)
+        pct = round((used / size) * 100) if size > 0 else 0
+    if pct is None:
+        return ""
+    pct_int = max(0, min(100, int(round(float(pct)))))
+    if pct_int >= 80:
+        color = C_RED
+    elif pct_int >= 55:
+        color = C_PEACH
+    else:
+        color = C_PINK
+
+    bar_len = max(7, bar_len)
+    if bar_len % 2 == 0:
+        bar_len += 1
+    mid = bar_len // 2
+    filled = max(0, min(bar_len, round((pct_int / 100) * bar_len)))
+    chars = []
+    for i in range(bar_len):
+        if i == mid:
+            chars.append(f"{C_MUTED}|{RESET}")
+        elif i < filled:
+            chars.append(f"{color}─{RESET}")
+        else:
+            chars.append(f"{C_BAR_EMPTY}─{RESET}")
+    bar = "".join(chars)
+    max_str = format_tokens(int(size)) if size else ""
+    if max_str:
+        return f"{C_BAR_EMPTY}─{RESET}{color}{pct_int}%{RESET}{bar}{C_MUTED}{max_str}{RESET}{C_BAR_EMPTY}─{RESET}"
+    return f"{C_BAR_EMPTY}─{RESET}{color}{pct_int}%{RESET}{bar}"
+
+
+def format_model(model: dict[str, Any] | None) -> str:
+    if not model:
+        return ""
+    name = str(model.get("display_name") or model.get("id") or "")
+    effort = str(model.get("effort") or "").lower()
+    if effort:
+        name = re.sub(r"\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$", "", name, flags=re.I)
+        return f"{C_PINK}{name}{RESET} {C_MAUVE}({effort}){RESET}"
+    return f"{C_PINK}{name}{RESET}"
+
+
+def main() -> None:
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        payload = {}
+
+    bridge_counts = sync_session_bridge(payload)
+
+    width = max(40, int(payload.get("terminal_width") or 100) - 2)
+    cwd = payload.get("cwd") or (payload.get("workspace") or {}).get("current_dir") or os.getcwd()
+
+    # Line 1 right: session-bridge ("1 waiting · 0/6" or "0/6")
+    widget_str = ""
+    if bridge_counts:
+        w, wk, tot = bridge_counts
+        segs: list[str] = []
+        if w > 0:
+            segs.append(f"{C_ACCENT}{BOLD}{w} waiting{RESET}")
+        segs.append(f"{C_TEXT}{wk}/{tot}{RESET}")
+        widget_str = f" {C_MUTED}·{RESET} ".join(segs)
+
+    # Line 1 left: session_name > path  git  subagents
+    tail_left: list[str] = [f"{C_BLUE}📁 {abbrev_path(cwd, 16)}{RESET}"]
+    vcs = payload.get("vcs") or {}
+    if vcs.get("type") == "git" or (Path(cwd) / ".git").exists():
+        git_seg = get_git_segment(cwd)
+        if git_seg:
+            tail_left.append(git_seg)
+
+    subagents = payload.get("subagents") or []
+    running_subs = sum(1 for s in subagents if s.get("status") in ("running", "waiting"))
+    if running_subs:
+        tail_left.append(f"{C_PEACH}⚡{running_subs}{RESET}")
+
+    tail_left_str = " ".join(tail_left)
+
+    title = (payload.get("conversation_title") or "").strip()
+    if title:
+        avail_for_title = max(8, width - visible_len(widget_str) - visible_len(tail_left_str) - 8)
+        max_title = min(36, avail_for_title)
+        short_title = title if len(title) <= max_title else title[: max(1, max_title - 1)] + "…"
+        left_str = f"{C_ROSE}✦ {short_title}{RESET} {C_MUTED}>{RESET} {tail_left_str}"
+    else:
+        left_str = tail_left_str
+
+    if widget_str:
+        gap1 = width - visible_len(left_str) - visible_len(widget_str)
+        line1 = f"{left_str}{' ' * gap1}{widget_str}" if gap1 >= 2 else f"{left_str}  {widget_str}"
+    else:
+        line1 = left_str
+
+    # Top line: [mode] + full-width context bar + model (with vim mode on left if active)
+    vim = payload.get("vim") or {}
+    vim_mode = vim.get("mode")
+    vim_str = f"{C_ROSE}-- {vim_mode} --{RESET}" if (vim_mode and vim_mode != "NORMAL") else ""
+
+    mode = payload.get("cycle_mode") or "default"
+    mode_str = f"{C_MAUVE}[{mode}]{RESET}"
+
+    prefix_parts = [p for p in (vim_str, mode_str) if p]
+    prefix_str = " ".join(prefix_parts)
+
+    model_seg = format_model(payload.get("model"))
+    ctx = payload.get("context_window")
+
+    # Compute exact bar length so the gap before model_seg is always 2 spaces
+    ctx_pct_len = len(f"{int(round(float(ctx.get('used_percentage') or 0)))}%") if ctx else 0
+    ctx_max_len = len(format_tokens(int(ctx.get("context_window_size") or 0))) if (ctx and ctx.get("context_window_size")) else 0
+    ctx_fixed = 1 + ctx_pct_len + ctx_max_len + (1 if ctx_max_len else 0)
+    prefix_w = visible_len(prefix_str) + 2 if prefix_str else 0
+    model_w = visible_len(model_seg) + 2 if model_seg else 0
+    raw_bar = max(7, width - prefix_w - model_w - ctx_fixed)
+    # build_context_bar keeps bar_len odd; round down to odd so it never overflows
+    bar_len = raw_bar if raw_bar % 2 == 1 else max(7, raw_bar - 1)
+    ctx_bar = build_context_bar(ctx, bar_len=bar_len)
+
+    if prefix_str and ctx_bar and model_seg:
+        gap2 = width - visible_len(prefix_str) - 2 - visible_len(ctx_bar) - visible_len(model_seg)
+        mid_gap = " " * max(2, gap2)
+        line2 = f"{prefix_str}  {ctx_bar}{mid_gap}{model_seg}"
+    elif ctx_bar and model_seg:
+        gap2 = width - visible_len(ctx_bar) - visible_len(model_seg)
+        line2 = f"{ctx_bar}{' ' * gap2}{model_seg}" if gap2 >= 2 else f"{ctx_bar}  {model_seg}"
+    else:
+        line2 = "  ".join(p for p in (prefix_str, ctx_bar, model_seg) if p)
+
+    lines = [p for p in (line2, line1) if p]
+
+    sys.stdout.write("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()
