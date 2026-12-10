@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 
 
-def _load_app_shortcut():
+def _load_module(name: str, rel_path: str):
     # Stub kittens.tui.handler when running under plain python3 (outside kitty +runpy).
     if "kittens.tui.handler" not in sys.modules:
         kittens_pkg = sys.modules.setdefault("kittens", types.ModuleType("kittens"))
@@ -25,15 +27,17 @@ def _load_app_shortcut():
         tui_pkg.handler = handler_mod
         sys.modules["kittens.tui.handler"] = handler_mod
 
-    mod_path = Path(__file__).resolve().parent.parent / "kitty" / "app_shortcut.py"
-    spec = importlib.util.spec_from_file_location("app_shortcut", mod_path)
+    mod_path = Path(__file__).resolve().parent.parent / rel_path
+    spec = importlib.util.spec_from_file_location(name, mod_path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-app_shortcut = _load_app_shortcut()
+app_shortcut = _load_module("app_shortcut", "kitty/app_shortcut.py")
+effort_overlay = _load_module("effort_overlay", "kitty/effort_overlay.py")
+statusline = _load_module("statusline", "agy/statusline.py")
 
 
 class TestAgyPromptParsing(unittest.TestCase):
@@ -110,6 +114,24 @@ class TestAgyPromptParsing(unittest.TestCase):
             "  > Gemini 4 Neon (Medium)\n"
             "Press Enter to select, Esc to cancel\n"
             + "\n" * 45
+        )
+        self.assertEqual(app_shortcut._parse_agy_prompt(screen), (False, "", 0))
+
+    def test_bottom_docked_model_picker_returns_not_visible(self) -> None:
+        screen = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "Switch Model\n"
+            "  Search:\n"
+            "  Gemini 4 Neon\n"
+            "  Gemini 4 Carbon\n"
+            "  Gemini 4 Hydrogen\n"
+            "> Orchestrator      (current)\n"
+            "▸ Planner   ◂ [Gemini 4 Neon] ▸      1 of 3    Effort    ●━━━━━━━●━━━━━━━◉───────○    high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3    Effort    ●━━━━━━━◉───────○───────○    medium\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Planner  tab Next Field  enter Select  esc Go Back\n"
+            "[accept-edits]  ─20%────────────────|────────────────1M─  Orchestrator (Neon) (high)\n"
         )
         self.assertEqual(app_shortcut._parse_agy_prompt(screen), (False, "", 0))
 
@@ -195,6 +217,114 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         )
         # 4. Both empty -> no-op (caller forwards fallback key)
         self.assertEqual(app_shortcut._compute_stash_toggle("", ""), ("", ""))
+
+    def test_orchestrator_custom_statusline_with_effort(self) -> None:
+        for effort in ("high", "xhigh"):
+            screen = (
+                "──────────────────────────────────────────────────────────────────────────────────────\n"
+                ">\n"
+                "──────────────────────────────────────────────────────────────────────────────────────\n"
+                f"[default]  ─7%──────────────────────|──────────────────────1M─  Orchestrator (Neon) ({effort})\n"
+            )
+            self.assertEqual(
+                app_shortcut._parse_agy_status(screen),
+                {"mode": "default", "model": "Orchestrator (Neon)", "effort": effort},
+            )
+
+    def test_is_orchestrator_model_and_step_direction(self) -> None:
+        self.assertTrue(app_shortcut._is_orchestrator_model("Orchestrator"))
+        self.assertTrue(app_shortcut._is_orchestrator_model("Orchestrator (Neon)"))
+        self.assertFalse(app_shortcut._is_orchestrator_model("Gemini 4 Neon"))
+
+        self.assertEqual(app_shortcut._effort_step_direction("low", "xhigh"), "right")
+        self.assertEqual(app_shortcut._effort_step_direction("xhigh", "low"), "left")
+        self.assertIsNone(app_shortcut._effort_step_direction("high", "high"))
+
+    def test_parse_focused_planner_effort(self) -> None:
+        single_line = (
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        self.assertEqual(app_shortcut._parse_focused_planner_effort(single_line), "high")
+
+        wrapped = (
+            "  Planner      Gemini 4 Neon         1 of 3\n"
+            "  Effort   ◂   ●━━━━━━━●━━━━━━━●━━━━━━━◉   ▸   [xhigh]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        self.assertEqual(app_shortcut._parse_focused_planner_effort(wrapped), "xhigh")
+
+        unfocused = (
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+            "▸ Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+        )
+        self.assertIsNone(app_shortcut._parse_focused_planner_effort(unfocused))
+
+
+class TestStatuslineOrchestratorEffort(unittest.TestCase):
+    def _write_settings(self, tmpdir: str, payload: dict) -> Path:
+        p = Path(tmpdir) / "settings.json"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    def test_default_high_when_planner_omitted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = self._write_settings(
+                tmp,
+                {"model": "Orchestrator (Neon)", "orchestrator": {"executor": "Gemini 4 Hydrogen (Medium)"}},
+            )
+            self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Neon)", sp), "high")
+            rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
+            clean = statusline.ANSI_RE.sub("", rendered)
+            self.assertEqual(clean, "Orchestrator (Neon) (high)")
+
+    def test_reads_planner_effort_variants_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp1 = self._write_settings(tmp, {"orchestrator": {"planner": "Gemini 4 Neon (XHigh)"}})
+            self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Neon)", sp1), "xhigh")
+            # Mismatch between active Orchestrator (Carbon) and saved Neon planner falls back to high.
+            self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Carbon)", sp1), "high")
+
+            sp2 = self._write_settings(tmp, {"orchestrator": {"planner": "gemini-4-neon-low"}})
+            self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Neon)", sp2), "low")
+
+            # Standalone model uses its own effort unchanged.
+            standalone = statusline.format_model(
+                {"display_name": "Gemini 4 Neon (Medium)", "effort": "medium"},
+                settings_path=sp1,
+            )
+            self.assertEqual(statusline.ANSI_RE.sub("", standalone), "Gemini 4 Neon (medium)")
+
+
+class TestEffortOverlayRendering(unittest.TestCase):
+    def test_4_tier_slider_and_constant_width(self) -> None:
+        levels = ["low", "medium", "high", "xhigh"]
+        expected = [
+            "Effort    ◉───────○───────○───────○    low   ",
+            "Effort    ●━━━━━━━◉───────○───────○    medium",
+            "Effort    ●━━━━━━━●━━━━━━━◉───────○    high  ",
+            "Effort    ●━━━━━━━●━━━━━━━●━━━━━━━◉    xhigh ",
+        ]
+        widths = set()
+        for idx, exp in enumerate(expected):
+            plain = effort_overlay.render_effort_line(levels, idx, ansi=False)
+            self.assertEqual(plain, exp)
+            widths.add(len(plain))
+            styled = effort_overlay.render_effort_line(levels, idx, ansi=True)
+            self.assertIn("\033[", styled)
+            self.assertEqual(statusline.ANSI_RE.sub("", styled), exp)
+        self.assertEqual(len(widths), 1)
+
+    def test_3_tier_slider(self) -> None:
+        levels = ["low", "medium", "high"]
+        self.assertEqual(
+            effort_overlay.render_effort_line(levels, 1, ansi=False),
+            "Effort    ●━━━━━━━◉───────○    medium",
+        )
+        self.assertEqual(
+            effort_overlay.render_effort_line(levels, 2, ansi=False),
+            "Effort    ●━━━━━━━●━━━━━━━◉    high  ",
+        )
 
 
 if __name__ == "__main__":

@@ -23,6 +23,9 @@ from pathlib import Path
 from typing import Any
 
 SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
+SETTINGS_PATH = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+_EFFORT_PAREN_RE = re.compile(r"\((none|minimal|low|medium|high|xhigh|max)\)\s*$", re.I)
+_EFFORT_SUFFIX_RE = re.compile(r"-(none|minimal|low|medium|high|xhigh|max)$", re.I)
 
 # Terminal Pink ASCII background palette (#c47a9b + #b8a0d8)
 RESET = "\033[0m"
@@ -422,11 +425,30 @@ def build_context_bar(ctx: dict[str, Any] | None, bar_len: int = 15) -> str:
     return f"{C_BAR_EMPTY}─{RESET}{color}{pct_int}%{RESET}{bar}"
 
 
-def format_model(model: dict[str, Any] | None) -> str:
+def read_orchestrator_effort(model_name: str, settings_path: Path | None = None) -> str:
+    """Return configured Planner effort for Orchestrator from agy settings (default 'high')."""
+    try:
+        data = json.loads((settings_path or SETTINGS_PATH).read_text(encoding="utf-8"))
+        planner = str((data.get("orchestrator") or {}).get("planner") or "").strip()
+    except Exception:
+        planner = ""
+
+    hint_match = re.search(r"\(([^)]+)\)\s*$", model_name)
+    hint = hint_match.group(1).strip() if hint_match else ""
+    if planner and (not hint or hint.lower() in planner.lower()):
+        m = _EFFORT_PAREN_RE.search(planner) or _EFFORT_SUFFIX_RE.search(planner)
+        if m:
+            return m.group(1).lower()
+    return "high"
+
+
+def format_model(model: dict[str, Any] | None, *, settings_path: Path | None = None) -> str:
     if not model:
         return ""
     name = str(model.get("display_name") or model.get("id") or "")
     effort = str(model.get("effort") or "").lower()
+    if not effort and name.lower().startswith("orchestrator"):
+        effort = read_orchestrator_effort(name, settings_path=settings_path)
     if effort:
         name = re.sub(r"\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$", "", name, flags=re.I)
         return f"{C_PINK}{name}{RESET} {C_MAUVE}({effort}){RESET}"

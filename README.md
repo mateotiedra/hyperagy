@@ -30,10 +30,10 @@
 `hyperagy` wraps `agy` directly inside **Kitty's in-process Python API** (zero subprocess latency) to give you:
 
 - **Prompt-preserving shortcuts & manual stash** — Trigger `/model`, `/clear`, or `/effort` *even when you already have a multi-line draft typed*, or press `Alt+X` anytime to stash your current draft, clear the prompt, and unstash/swap it back with `Alt+X` later. Your draft is stashed from Kitty's screen buffer and restored via bracketed paste.
-- **One-key thinking-level cycling** — Press `Shift+Tab` to cycle reasoning effort (`low → medium → high → xhigh → low` on Neon/Hydrogen; `low → medium → high → low` on Carbon/Claude) with optimistic rapid-press handling.
+- **One-key thinking-level cycling** — Press `Shift+Tab` to cycle reasoning effort (`low → medium → high → xhigh → low` on Neon/Hydrogen; `low → medium → high → low` on Carbon/Claude) with optimistic rapid-press handling. When **Orchestrator** is active, `Shift+Tab` opens a clean single-line Kitty effort slider overlay (preselected to the next tier) and applies the selected Planner effort via `/model` on `Shift` release or `Enter`.
 - **One-key model cycling** — Press `Ctrl+P` to cycle through `Gemini 4 Neon → Gemini 4 Carbon → Gemini 4 Hydrogen → Orchestrator` directly via `/model`, without losing your draft.
 - **Instant `plan` mode toggle** — Press `Ctrl+Shift+P` to jump straight into `[plan]` mode without losing your draft; press `Ctrl+Shift+P` again to return to your previous mode.
-- **Dark-Sakura 2-line status bar** — Full-width dynamic context bar (color-coded by usage), mode badge, active model & thinking level, git status (`+staged ?untracked`), active subagent count, and live cross-window session counters.
+- **Dark-Sakura 2-line status bar** — Full-width dynamic context bar (color-coded by usage), mode badge, active model & thinking level (including Orchestrator Planner effort), git status (`+staged ?untracked`), active subagent count, and live cross-window session counters.
 - **Live session switcher** — Press `Ctrl+Space` from anywhere in Kitty to jump straight to any active `agy` (or `omp`) session, sorted by `waiting → working → idle`.
 - **Zero interference outside `agy`** — Every shortcut checks the foreground process and passes the original key through untouched in `zsh`, `vim`, `tmux`, or when an `agy` overlay is already open.
 
@@ -137,6 +137,7 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 hyperagy/
 ├── kitty/
 │   ├── app_shortcut.py             # Parameterized in-process Kitty kitten for agy shortcuts
+│   ├── effort_overlay.py           # Single-line Kitty overlay effort slider for Orchestrator
 │   ├── hyperagy.conf               # Kitty keybinding snippet (included from kitty.conf)
 │   └── session-bridge-switcher.py  # Ctrl+Space overlay to jump between live sessions
 ├── agy/

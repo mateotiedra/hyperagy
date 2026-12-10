@@ -64,10 +64,27 @@ _MODEL_PICKER_WAIT_S = 2.0
 _MODEL_FILTER_WAIT_S = 1.2
 _MODEL_CYCLE_TIMEOUT_S = 15.0
 
+_ORCH_STEP_WAIT_S = 0.35
+_ORCH_MAX_STEPS = 6
+_PLANNER_FOCUSED_EFFORT_RE = re.compile(
+    r"Planner\b(?:(?!\bExecutor\b).)*?\bEffort\b(?:(?!\bExecutor\b).)*?\[(none|minimal|low|medium|high|xhigh|max)\]",
+    re.I | re.S,
+)
+_EFFORT_PAREN_RE = re.compile(r"\((none|minimal|low|medium|high|xhigh|max)\)\s*$", re.I)
+_EFFORT_SUFFIX_RE = re.compile(r"-(none|minimal|low|medium|high|xhigh|max)$", re.I)
+_OVERLAY_MARKERS = (
+    "Switch Model",
+    "Search:",
+    "Set Effort",
+    "esc Go Back",
+    "Esc to cancel",
+    "↑/↓ Navigate",
+)
+
 _CUSTOM_MODE_RE = re.compile(r"\[(default|accept-edits|auto|plan)\]")
 _BUILTIN_MODE_RE = re.compile(r"(?:^|\s)(accept-edits|auto|plan)\s*·")
 _CUSTOM_MODEL_EFFORT_RE = re.compile(
-    r"([A-Za-z0-9][A-Za-z0-9 ._-]*?)\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$",
+    r"(?:^|\s{2,})((?:[A-Za-z0-9._()-]| (?! ))+?)\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$",
     re.I,
 )
 _BUILTIN_MODEL_EFFORT_RE = re.compile(
@@ -131,6 +148,13 @@ def _find_prompt_bounds(lines: list[str]) -> tuple[int, int]:
     return top_idx, bottom_idx
 
 
+def _has_bottom_overlay(lines: list[str], bottom_idx: int) -> bool:
+    below = [ln.strip() for ln in lines[bottom_idx + 1 :] if ln.strip()]
+    if len(below) > 5:
+        return True
+    return any(marker in ln for ln in below for marker in _OVERLAY_MARKERS)
+
+
 def _parse_agy_prompt(
     screen_text: str, ansi_text: str | None = None
 ) -> tuple[bool, str, int]:
@@ -140,7 +164,7 @@ def _parse_agy_prompt(
     """
     lines = screen_text.splitlines()
     top_idx, bottom_idx = _find_prompt_bounds(lines)
-    if top_idx < 0:
+    if top_idx < 0 or _has_bottom_overlay(lines, bottom_idx):
         return False, "", 0
 
     prompt_lines = lines[top_idx + 1 : bottom_idx]
@@ -240,6 +264,43 @@ def _next_effort(model_name: str, current_effort: str) -> str:
     if cur in levels:
         return levels[(levels.index(cur) + 1) % len(levels)]
     return levels[0]
+
+
+def _is_orchestrator_model(model_name: str) -> bool:
+    return model_name.strip().lower().startswith("orchestrator")
+
+
+def _read_orchestrator_effort(
+    model_name: str, settings_path: Path | None = None
+) -> str:
+    """Return configured Planner effort for Orchestrator from agy settings (default 'high')."""
+    path = settings_path or (Path.home() / ".gemini" / "antigravity-cli" / "settings.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        planner = str((data.get("orchestrator") or {}).get("planner") or "").strip()
+    except Exception:
+        planner = ""
+
+    hint_match = re.search(r"\(([^)]+)\)\s*$", model_name)
+    hint = hint_match.group(1).strip() if hint_match else ""
+    if planner and (not hint or hint.lower() in planner.lower()):
+        m = _EFFORT_PAREN_RE.search(planner) or _EFFORT_SUFFIX_RE.search(planner)
+        if m:
+            return m.group(1).lower()
+    return "high"
+
+
+def _parse_focused_planner_effort(screen_text: str) -> str | None:
+    m = _PLANNER_FOCUSED_EFFORT_RE.search(screen_text)
+    return m.group(1).lower() if m else None
+
+
+def _effort_step_direction(current_effort: str, target_effort: str) -> str | None:
+    cur = current_effort.strip().lower()
+    tgt = target_effort.strip().lower()
+    if cur not in _EFFORT_ORDER or tgt not in _EFFORT_ORDER or cur == tgt:
+        return None
+    return "right" if _EFFORT_ORDER.index(tgt) > _EFFORT_ORDER.index(cur) else "left"
 
 
 def _default_agent_mode() -> str:
@@ -471,9 +532,180 @@ def _run_agy_mode(
     _boss_store(boss, "_app_shortcut_mode_timers")[window_id] = timer_id
 
 
+def _apply_orchestrator_effort(
+    boss: Any,
+    window: Any,
+    apps: set[str],
+    fallback_key: str,
+    target_effort: str,
+) -> None:
+    from kitty.fast_data_types import add_timer
+
+    visible, draft, line_count = _read_agy_prompt(window)
+    if not visible:
+        return
+
+    window_id = window.id
+    inherited_draft = _cancel_stash(boss, window_id)
+    effective_draft = draft or inherited_draft
+    now = time.monotonic()
+
+    if draft:
+        _clear_prompt(window, draft, line_count)
+        initial_phase = "clearing"
+        picker_wait_started = 0.0
+    else:
+        window.write_to_child("/model")
+        window.send_key("enter")
+        initial_phase = "waiting_picker"
+        picker_wait_started = now
+
+    orch_row_re = re.compile(r"^\s*>\s*Orchestrator(?:\s|$|\()", re.M | re.I)
+
+    state: dict[str, Any] = {
+        "phase": initial_phase,
+        "clear_attempts": 1 if draft else 0,
+        "started_at": now,
+        "picker_wait_started": picker_wait_started,
+        "filter_sent_at": 0.0,
+        "focus_sent_at": 0.0,
+        "step_sent_at": 0.0,
+        "last_effort": "",
+        "steps": 0,
+        "retries": 0,
+    }
+
+    def on_tick(timer_id: int | None) -> None:
+        w = boss.window_id_map.get(window_id)
+        tick_now = time.monotonic()
+        if (
+            w is None
+            or w.destroyed
+            or not _matches_foreground_app(w, apps)
+            or tick_now - state["started_at"] > _MODEL_CYCLE_TIMEOUT_S
+        ):
+            _cancel_stash(boss, window_id)
+            return
+
+        scr = w.as_text()
+        ansi_scr = w.as_text(as_ansi=True)
+        vis, cur_text, cur_lines = _parse_agy_prompt(scr, ansi_scr)
+        phase = state["phase"]
+
+        if phase == "clearing":
+            if vis and not cur_text:
+                w.write_to_child("/model")
+                w.send_key("enter")
+                state["phase"] = "waiting_picker"
+                state["picker_wait_started"] = tick_now
+            elif vis and state["clear_attempts"] < _MAX_CLEAR_ATTEMPTS:
+                state["clear_attempts"] += 1
+                _clear_prompt(w, cur_text, cur_lines)
+            else:
+                _cancel_stash(boss, window_id)
+            return
+
+        if phase == "waiting_picker":
+            if not vis and "Search:" in scr:
+                if "Planner" in scr:
+                    w.send_key("tab")
+                    state["phase"] = "waiting_focus"
+                    state["focus_sent_at"] = tick_now
+                else:
+                    w.write_to_child("Orchestrator")
+                    state["phase"] = "waiting_filter"
+                    state["filter_sent_at"] = tick_now
+            elif tick_now - state["picker_wait_started"] >= _MODEL_PICKER_WAIT_S:
+                _cancel_stash(boss, window_id)
+            return
+
+        if phase == "waiting_filter":
+            if "Planner" in scr and orch_row_re.search(scr):
+                w.send_key("tab")
+                state["phase"] = "waiting_focus"
+                state["focus_sent_at"] = tick_now
+            elif tick_now - state["filter_sent_at"] >= _MODEL_FILTER_WAIT_S:
+                w.send_key("escape")
+                state["phase"] = "waiting_return"
+            return
+
+        if phase == "waiting_focus":
+            focused = _parse_focused_planner_effort(scr)
+            if focused is not None:
+                if focused == target_effort:
+                    w.send_key("enter")
+                    state["phase"] = "waiting_return"
+                else:
+                    direction = _effort_step_direction(focused, target_effort)
+                    if direction:
+                        w.send_key(direction)
+                        state["last_effort"] = focused
+                        state["steps"] = 1
+                        state["retries"] = 0
+                        state["step_sent_at"] = tick_now
+                        state["phase"] = "stepping"
+                    else:
+                        w.send_key("escape")
+                        state["phase"] = "waiting_return"
+            elif tick_now - state["focus_sent_at"] >= _MODEL_FILTER_WAIT_S:
+                w.send_key("escape")
+                state["phase"] = "waiting_return"
+            return
+
+        if phase == "stepping":
+            focused = _parse_focused_planner_effort(scr)
+            if focused == target_effort:
+                w.send_key("enter")
+                state["phase"] = "waiting_return"
+            elif focused is not None and focused != state["last_effort"]:
+                state["last_effort"] = focused
+                state["retries"] = 0
+                direction = _effort_step_direction(focused, target_effort)
+                if direction and state["steps"] < _ORCH_MAX_STEPS:
+                    w.send_key(direction)
+                    state["steps"] += 1
+                    state["step_sent_at"] = tick_now
+                else:
+                    w.send_key("enter")
+                    state["phase"] = "waiting_return"
+            elif tick_now - state["step_sent_at"] >= _ORCH_STEP_WAIT_S:
+                if state["retries"] < 1 and focused is not None:
+                    direction = _effort_step_direction(focused, target_effort)
+                    if direction:
+                        state["retries"] += 1
+                        w.send_key(direction)
+                        state["step_sent_at"] = tick_now
+                    else:
+                        w.send_key("enter")
+                        state["phase"] = "waiting_return"
+                else:
+                    w.send_key("enter")
+                    state["phase"] = "waiting_return"
+            return
+
+        if phase == "waiting_return":
+            if vis:
+                if effective_draft and not cur_text:
+                    w.paste_text(effective_draft)
+                _cancel_stash(boss, window_id)
+
+    timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
+    _boss_store(boss, "_app_shortcut_stashes")[window_id] = (timer_id, effective_draft)
+
+
 def _run_agy_cycle_effort(
     boss: Any, window: Any, apps: set[str], fallback_key: str
 ) -> None:
+    overlays = _boss_store(boss, "_app_shortcut_effort_overlays")
+    window_id = window.id
+    existing_overlay_id = overlays.get(window_id)
+    if existing_overlay_id is not None:
+        overlay_win = boss.window_id_map.get(existing_overlay_id)
+        if overlay_win is not None and not overlay_win.destroyed:
+            overlay_win.send_key("shift+tab")
+            return
+        overlays.pop(window_id, None)
+
     screen_text = window.as_text()
     visible, _, _ = _parse_agy_prompt(screen_text)
     if not visible:
@@ -483,12 +715,67 @@ def _run_agy_cycle_effort(
     status = _parse_agy_status(screen_text)
     model_name = status.get("model", "")
     screen_effort = status.get("effort", "")
+
+    if _is_orchestrator_model(model_name):
+        now = time.monotonic()
+        optimistic = _boss_store(boss, "_app_shortcut_effort_cache")
+        cached = optimistic.get(window_id)
+        current_effort = ""
+        if cached is not None:
+            cached_model, cached_effort, cached_at = cached
+            if (
+                cached_model == model_name
+                and now - cached_at <= _MODEL_OPTIMISTIC_TTL_S
+            ):
+                current_effort = cached_effort
+        if not current_effort:
+            current_effort = screen_effort or _read_orchestrator_effort(model_name)
+
+        levels = _effort_levels_for_model(model_name, current_effort)
+        preselected_idx = (
+            (levels.index(current_effort) + 1) % len(levels)
+            if current_effort in levels
+            else 0
+        )
+
+        def on_overlay_done(data: Any, target_wid: int, b: Any) -> None:
+            _boss_store(b, "_app_shortcut_effort_overlays").pop(target_wid, None)
+            chosen = (
+                str(data.get("effort") or "").strip().lower()
+                if isinstance(data, dict)
+                else ""
+            )
+            if not chosen or chosen == current_effort:
+                return
+            w = b.window_id_map.get(target_wid)
+            if w is None or w.destroyed or not _matches_foreground_app(w, apps):
+                return
+            _boss_store(b, "_app_shortcut_effort_cache")[target_wid] = (
+                model_name,
+                chosen,
+                time.monotonic(),
+            )
+            _apply_orchestrator_effort(b, w, apps, fallback_key, chosen)
+
+        def on_overlay_removed(target_wid: int, b: Any) -> None:
+            _boss_store(b, "_app_shortcut_effort_overlays").pop(target_wid, None)
+
+        overlay_win = boss.run_kitten_with_metadata(
+            "effort_overlay.py",
+            args=[",".join(levels), str(preselected_idx)],
+            window=window,
+            custom_callback=on_overlay_done,
+            action_on_removal=on_overlay_removed,
+        )
+        if overlay_win is not None:
+            overlays[window_id] = overlay_win.id
+        return
+
     if not screen_effort:
         # Model has fixed reasoning effort or status line wasn't readable; open /effort picker.
         _run_stash_cmd(boss, window, apps, fallback_key, "/effort")
         return
 
-    window_id = window.id
     now = time.monotonic()
     optimistic = _boss_store(boss, "_app_shortcut_effort_cache")
     cached = optimistic.get(window_id)
