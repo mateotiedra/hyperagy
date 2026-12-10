@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 
 def _load_module(name: str, rel_path: str):
@@ -172,6 +173,123 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         self.assertEqual(app_shortcut._next_effort("Gemini 4 Carbon", "high"), "low")
         self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "low"), "medium")
         self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "high"), "low")
+
+    def test_effort_cycling_first_press_toggles_medium_and_high(self) -> None:
+        # 4-tier model
+        self.assertEqual(app_shortcut._next_effort("Gemini 4 Neon", "low", first_press=True), "medium")
+        self.assertEqual(app_shortcut._next_effort("Gemini 4 Neon", "medium", first_press=True), "high")
+        self.assertEqual(app_shortcut._next_effort("Gemini 4 Neon", "high", first_press=True), "medium")
+        self.assertEqual(app_shortcut._next_effort("Gemini 4 Neon", "xhigh", first_press=True), "low")
+        # 3-tier models
+        self.assertEqual(app_shortcut._next_effort("Gemini 4 Carbon", "low", first_press=True), "medium")
+        self.assertEqual(app_shortcut._next_effort("Gemini 4 Carbon", "medium", first_press=True), "high")
+        self.assertEqual(app_shortcut._next_effort("Gemini 4 Carbon", "high", first_press=True), "medium")
+        self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "low", first_press=True), "medium")
+        self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "medium", first_press=True), "high")
+        self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "high", first_press=True), "medium")
+
+    def test_run_agy_cycle_effort_standalone_first_press_then_cycle(self) -> None:
+        class DummyWindow:
+            def __init__(self, screen: str) -> None:
+                self.id = 42
+                self.screen = screen
+                self.written: list[str] = []
+                self.keys: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screen
+
+            def write_to_child(self, text: str) -> None:
+                self.written.append(text)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        def make_screen(effort: str) -> str:
+            return (
+                "──────────────────────────────────────────────────────────────────────────────────────\n"
+                ">\n"
+                "──────────────────────────────────────────────────────────────────────────────────────\n"
+                f"[default]  ─7%──────────────────────|──────────────────────1M─  Gemini 4 Neon ({effort})\n"
+            )
+
+        boss = DummyBoss()
+        win = DummyWindow(make_screen("high"))
+        now = 100.0
+        fast_data_types = types.ModuleType("kitty.fast_data_types")
+        fast_data_types.add_timer = lambda *_args, **_kwargs: 1
+        fast_data_types.remove_timer = lambda *_args, **_kwargs: None
+        kitty_pkg = types.ModuleType("kitty")
+        kitty_pkg.fast_data_types = fast_data_types
+
+        with (
+            patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: now),
+        ):
+            # 1st press from high -> medium
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            # 2nd press within TTL -> cycles normally medium -> high
+            now += 0.3
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            # 3rd press within TTL -> cycles normally high -> xhigh
+            now += 0.3
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            # 4th press within TTL -> cycles normally xhigh -> low
+            now += 0.3
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+
+            self.assertEqual(
+                win.written,
+                ["/effort medium", "/effort high", "/effort xhigh", "/effort low"],
+            )
+
+            # After TTL expires with screen now showing medium -> first press toggles to high
+            win.screen = make_screen("medium")
+            now += app_shortcut._EFFORT_OPTIMISTIC_TTL_S + 0.5
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            self.assertEqual(win.written[-1], "/effort high")
+
+    def test_run_agy_cycle_effort_orchestrator_preselects_medium_high_toggle(self) -> None:
+        class DummyWindow:
+            def __init__(self, screen: str) -> None:
+                self.id = 77
+                self.screen = screen
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screen
+
+        class DummyOverlay:
+            id = 999
+            destroyed = False
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+                self.calls: list[tuple[str, list[str]]] = []
+
+            def run_kitten_with_metadata(self, kitten: str, args: list[str], **_kwargs):
+                self.calls.append((kitten, args))
+                return DummyOverlay()
+
+        def make_orch_screen(effort: str) -> str:
+            return (
+                "──────────────────────────────────────────────────────────────────────────────────────\n"
+                ">\n"
+                "──────────────────────────────────────────────────────────────────────────────────────\n"
+                f"[default]  ─7%──────────────────────|──────────────────────1M─  Orchestrator (Neon) ({effort})\n"
+            )
+
+        boss_high = DummyBoss()
+        app_shortcut._run_agy_cycle_effort(boss_high, DummyWindow(make_orch_screen("high")), {"agy"}, "shift+tab")
+        self.assertEqual(boss_high.calls, [("effort_overlay.py", ["low,medium,high,xhigh", "1"])])
+
+        boss_med = DummyBoss()
+        app_shortcut._run_agy_cycle_effort(boss_med, DummyWindow(make_orch_screen("medium")), {"agy"}, "shift+tab")
+        self.assertEqual(boss_med.calls, [("effort_overlay.py", ["low,medium,high,xhigh", "2"])])
 
     def test_orchestrator_statusline_parsing(self) -> None:
         custom_orch = (

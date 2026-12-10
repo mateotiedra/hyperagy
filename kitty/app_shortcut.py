@@ -258,9 +258,16 @@ def _effort_levels_for_model(model_name: str, current_effort: str) -> list[str]:
     return levels
 
 
-def _next_effort(model_name: str, current_effort: str) -> str:
+def _next_effort(
+    model_name: str, current_effort: str, *, first_press: bool = False
+) -> str:
     levels = _effort_levels_for_model(model_name, current_effort)
     cur = current_effort.lower()
+    if first_press:
+        if cur == "medium" and "high" in levels:
+            return "high"
+        if cur == "high" and "medium" in levels:
+            return "medium"
     if cur in levels:
         return levels[(levels.index(cur) + 1) % len(levels)]
     return levels[0]
@@ -732,10 +739,9 @@ def _run_agy_cycle_effort(
             current_effort = screen_effort or _read_orchestrator_effort(model_name)
 
         levels = _effort_levels_for_model(model_name, current_effort)
+        initial_target = _next_effort(model_name, current_effort, first_press=True)
         preselected_idx = (
-            (levels.index(current_effort) + 1) % len(levels)
-            if current_effort in levels
-            else 0
+            levels.index(initial_target) if initial_target in levels else 0
         )
 
         def on_overlay_done(data: Any, target_wid: int, b: Any) -> None:
@@ -781,6 +787,7 @@ def _run_agy_cycle_effort(
     cached = optimistic.get(window_id)
 
     current_effort = screen_effort
+    is_continuing_cycle = False
     if cached is not None:
         cached_model, cached_effort, cached_at = cached
         if (
@@ -788,8 +795,11 @@ def _run_agy_cycle_effort(
             and now - cached_at <= _EFFORT_OPTIMISTIC_TTL_S
         ):
             current_effort = cached_effort
+            is_continuing_cycle = True
 
-    target_effort = _next_effort(model_name, current_effort)
+    target_effort = _next_effort(
+        model_name, current_effort, first_press=not is_continuing_cycle
+    )
     optimistic[window_id] = (model_name, target_effort, now)
     _run_stash_cmd(boss, window, apps, fallback_key, f"/effort {target_effort}")
 
