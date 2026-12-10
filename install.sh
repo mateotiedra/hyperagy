@@ -4,6 +4,8 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KITTY_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kitty"
 AGY_DIR="$HOME/.gemini/antigravity-cli"
+GEMINI_CONFIG_DIR="$HOME/.gemini/config"
+OMP_AGENT_DIR="$HOME/.omp/agent"
 
 echo "Installing hyperagy from $REPO_DIR..."
 
@@ -31,7 +33,55 @@ ln -sfn "$REPO_DIR/agy/statusline.py" "$AGY_DIR/statusline.py"
 ln -sfn "$REPO_DIR/agy/session-bridge-hook.py" "$AGY_DIR/session-bridge-hook.py"
 chmod +x "$REPO_DIR/agy/statusline.py" "$REPO_DIR/agy/session-bridge-hook.py"
 
-# 4. Reload any running Kitty instances
+# 4. Merge session-bridge hook config into ~/.gemini/config/hooks.json
+mkdir -p "$GEMINI_CONFIG_DIR"
+python3 - "$REPO_DIR/agy/hooks.json" "$GEMINI_CONFIG_DIR/hooks.json" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+src_path = Path(sys.argv[1])
+dst_path = Path(sys.argv[2])
+
+src = json.loads(src_path.read_text(encoding="utf-8"))
+dst = {}
+if dst_path.exists():
+    try:
+        loaded = json.loads(dst_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            dst = loaded
+    except Exception:
+        pass
+
+dst["session-bridge"] = src["session-bridge"]
+tmp = dst_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(dst, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, dst_path)
+PY
+echo "Merged 'session-bridge' hook into $GEMINI_CONFIG_DIR/hooks.json"
+
+# 5. Optional omp session-bridge extension symlink
+if [ -d "$OMP_AGENT_DIR" ]; then
+    mkdir -p "$OMP_AGENT_DIR/extensions"
+    OMP_EXT_TARGET="$OMP_AGENT_DIR/extensions/session-bridge"
+    if [ -L "$OMP_EXT_TARGET" ]; then
+        rm -f "$OMP_EXT_TARGET"
+    elif [ -d "$OMP_EXT_TARGET" ]; then
+        BACKUP="$OMP_EXT_TARGET.bak"
+        if [ -e "$BACKUP" ]; then
+            BACKUP="$OMP_EXT_TARGET.bak.$(date +%s)"
+        fi
+        mv "$OMP_EXT_TARGET" "$BACKUP"
+        echo "Backed up existing $OMP_EXT_TARGET to $BACKUP"
+    fi
+    ln -s "$REPO_DIR/omp/extensions/session-bridge" "$OMP_EXT_TARGET"
+    echo "Symlinked omp session-bridge extension -> $OMP_EXT_TARGET"
+else
+    echo "Skipped omp session-bridge extension ($OMP_AGENT_DIR not found)"
+fi
+
+# 6. Reload any running Kitty instances
 reloaded=0
 for sock in /tmp/kitty-*; do
     if [ -S "$sock" ]; then

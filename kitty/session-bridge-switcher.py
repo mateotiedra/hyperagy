@@ -2,7 +2,7 @@
 """
 Kitty overlay switcher for ~/.omp/agent/session-bridge/*.json (omp + agy sessions).
 Launched via:
-  map ctrl+shift+space launch --type=overlay --allow-remote-control /home/daap/.config/kitty/session-bridge-switcher.py @active-kitty-window-id
+  map ctrl+shift+space launch --type=overlay --allow-remote-control ~/.config/kitty/session-bridge-switcher.py @active-kitty-window-id
 """
 
 from __future__ import annotations

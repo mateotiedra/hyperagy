@@ -276,14 +276,14 @@ class TestStatuslineOrchestratorEffort(unittest.TestCase):
             self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Neon)", sp), "high")
             rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
             clean = statusline.ANSI_RE.sub("", rendered)
-            self.assertEqual(clean, "Orchestrator (Neon) (high)")
+            self.assertEqual(clean, "Orchestrator (Hydrogen) (high)")
 
     def test_reads_planner_effort_variants_and_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sp1 = self._write_settings(tmp, {"orchestrator": {"planner": "Gemini 4 Neon (XHigh)"}})
             self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Neon)", sp1), "xhigh")
-            # Mismatch between active Orchestrator (Carbon) and saved Neon planner falls back to high.
-            self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Carbon)", sp1), "high")
+            # The saved planner wins regardless of agy's (fixed) display label.
+            self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Carbon)", sp1), "xhigh")
 
             sp2 = self._write_settings(tmp, {"orchestrator": {"planner": "gemini-4-neon-low"}})
             self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Neon)", sp2), "low")
@@ -294,6 +294,40 @@ class TestStatuslineOrchestratorEffort(unittest.TestCase):
                 settings_path=sp1,
             )
             self.assertEqual(statusline.ANSI_RE.sub("", standalone), "Gemini 4 Neon (medium)")
+
+
+class TestStatuslinePlannerLabel(unittest.TestCase):
+    def test_short_planner_label(self) -> None:
+        self.assertEqual(statusline.short_planner_label("Claude Opus 5.5 (Medium)"), "Opus 5.5")
+        self.assertEqual(statusline.short_planner_label("Gemini 4 Neon (XHigh)"), "Neon")
+        self.assertEqual(statusline.short_planner_label("gemini-4-neon-low"), "neon")
+
+    def test_orchestrator_shows_planner_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "settings.json"
+            sp.write_text(
+                json.dumps(
+                    {
+                        "model": "Orchestrator (Neon)",
+                        "orchestrator": {"planner": "Claude Opus 5.5 (Medium)", "executor": "Claude Sonnet 5.5 (Medium)"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
+            self.assertEqual(statusline.ANSI_RE.sub("", rendered), "Orchestrator (Opus/Sonnet) (medium)")
+
+            sp.write_text(
+                json.dumps({"orchestrator": {"planner": "Claude Opus 5.5 (Medium)"}}), encoding="utf-8"
+            )
+            rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
+            self.assertEqual(statusline.ANSI_RE.sub("", rendered), "Orchestrator (Opus) (medium)")
+
+    def test_compact_model_label(self) -> None:
+        self.assertEqual(statusline.compact_model_label("Claude Opus 5.5 (Medium)"), "Opus")
+        self.assertEqual(statusline.compact_model_label("Claude Sonnet 5.5 (Medium)"), "Sonnet")
+        self.assertEqual(statusline.compact_model_label("Gemini 4 Hydrogen (Medium)"), "Hydrogen")
+        self.assertEqual(statusline.compact_model_label("gemini-4-neon-low"), "neon")
 
 
 class TestEffortOverlayRendering(unittest.TestCase):

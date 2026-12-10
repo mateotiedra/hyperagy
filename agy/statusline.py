@@ -425,17 +425,40 @@ def build_context_bar(ctx: dict[str, Any] | None, bar_len: int = 15) -> str:
     return f"{C_BAR_EMPTY}─{RESET}{color}{pct_int}%{RESET}{bar}"
 
 
-def read_orchestrator_effort(model_name: str, settings_path: Path | None = None) -> str:
-    """Return configured Planner effort for Orchestrator from agy settings (default 'high')."""
+def read_orchestrator_role(role: str, settings_path: Path | None = None) -> str:
+    """Return the configured Orchestrator model string for a role ('' if unset)."""
     try:
         data = json.loads((settings_path or SETTINGS_PATH).read_text(encoding="utf-8"))
-        planner = str((data.get("orchestrator") or {}).get("planner") or "").strip()
+        return str((data.get("orchestrator") or {}).get(role) or "").strip()
     except Exception:
-        planner = ""
+        return ""
 
-    hint_match = re.search(r"\(([^)]+)\)\s*$", model_name)
-    hint = hint_match.group(1).strip() if hint_match else ""
-    if planner and (not hint or hint.lower() in planner.lower()):
+
+def read_orchestrator_planner(settings_path: Path | None = None) -> str:
+    """Return the configured Orchestrator planner model string ('' if unset)."""
+    return read_orchestrator_role("planner", settings_path)
+
+
+_VENDOR_PREFIX_RE = re.compile(r"^(claude|gemini(?:[\s-]+[\d.]+)?|gpt)[\s-]+", re.I)
+
+
+def short_planner_label(planner: str) -> str:
+    """'Claude Opus 5.5 (Medium)' -> 'Opus 5.5'; 'Gemini 4 Neon (XHigh)' -> 'Neon'."""
+    s = _EFFORT_PAREN_RE.sub("", planner).strip()
+    s = _EFFORT_SUFFIX_RE.sub("", s).strip()
+    return _VENDOR_PREFIX_RE.sub("", s).strip()
+
+
+def compact_model_label(model: str) -> str:
+    """'Claude Opus 5.5 (Medium)' -> 'Opus'; 'Gemini 4 Hydrogen' -> 'Hydrogen'."""
+    s = short_planner_label(model)
+    return re.sub(r"[\s-]+[\d.]+$", "", s).strip()
+
+
+def read_orchestrator_effort(model_name: str, settings_path: Path | None = None) -> str:
+    """Return configured Planner effort for Orchestrator from agy settings (default 'high')."""
+    planner = read_orchestrator_planner(settings_path)
+    if planner:
         m = _EFFORT_PAREN_RE.search(planner) or _EFFORT_SUFFIX_RE.search(planner)
         if m:
             return m.group(1).lower()
@@ -447,8 +470,13 @@ def format_model(model: dict[str, Any] | None, *, settings_path: Path | None = N
         return ""
     name = str(model.get("display_name") or model.get("id") or "")
     effort = str(model.get("effort") or "").lower()
-    if not effort and name.lower().startswith("orchestrator"):
-        effort = read_orchestrator_effort(name, settings_path=settings_path)
+    if name.lower().startswith("orchestrator"):
+        roles = (read_orchestrator_role(r, settings_path) for r in ("planner", "executor"))
+        labels = [x for x in (compact_model_label(m) for m in roles if m) if x]
+        if labels:
+            name = f"Orchestrator ({'/'.join(labels)})"
+        if not effort:
+            effort = read_orchestrator_effort(name, settings_path=settings_path)
     if effort:
         name = re.sub(r"\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$", "", name, flags=re.I)
         return f"{C_PINK}{name}{RESET} {C_MAUVE}({effort}){RESET}"

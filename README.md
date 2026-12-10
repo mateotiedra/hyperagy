@@ -58,6 +58,8 @@
 - **Linux** with [Kitty](https://sw.kovidgoyal.net/kitty/) (`allow_remote_control yes` + `listen_on unix:/tmp/kitty-{kitty_pid}`)
 - **Python 3.10+** (standard library only — zero external dependencies)
 - **Antigravity CLI (`agy`)**
+- **`fzf`** (used by the `Ctrl+Space` Kitty session switcher overlay)
+- **Optional:** [Oh My Pi (`omp`)](https://github.com/can1357/oh-my-pi) & [Bun](https://bun.sh/) if using the `omp` session-bridge extension (`/sheesh` + tests)
 
 ---
 
@@ -70,10 +72,11 @@ cd hyperagy
 ```
 
 `install.sh` is idempotent and:
-1. Symlinks the Kitty kitten, session switcher, and `hyperagy.conf` into `~/.config/kitty/`.
+1. Symlinks the Kitty kittens, session switcher, and `hyperagy.conf` into `~/.config/kitty/`.
 2. Appends `include hyperagy.conf` to `~/.config/kitty/kitty.conf` (if not already present).
-3. Symlinks `statusline.py` and `session-bridge-hook.py` into `~/.gemini/antigravity-cli/`.
-4. Reloads all running Kitty instances via `kitten @ load-config`.
+3. Symlinks `statusline.py` and `session-bridge-hook.py` into `~/.gemini/antigravity-cli/`, and merges `agy/hooks.json` into `~/.gemini/config/hooks.json`.
+4. Symlinks `omp/extensions/session-bridge` into `~/.omp/agent/extensions/session-bridge` (when `~/.omp/agent` exists).
+5. Reloads all running Kitty instances via `kitten @ load-config`.
 
 ### Enable the Dark-Sakura Status Line
 
@@ -127,7 +130,21 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 - **In-process Kitty kitten (`@result_handler(no_ui=True)`)** — Runs directly inside Kitty's boss process with sub-millisecond latency instead of spawning a shell/Python process per keypress.
 - **Screen-buffer prompt stashing** — Reads `agy`'s prompt box from `window.as_text()` (skipping trailing blank terminal rows and ignoring dim ANSI placeholder text), clears safely using `down` + `ctrl+e` + `\x7f` (never `Ctrl+D`), watches via `kitty.fast_data_types.add_timer` until the overlay closes, and restores multi-line drafts with `window.paste_text()` (bracketed paste, no accidental submit).
 - **Persistent state on `boss`** — Because Kitty executes custom `.py` kittens in a fresh globals dict on every keypress, pending stash timers, previous modes, and optimistic effort state are stored per-window on `boss`.
-- **Session bridge** — `statusline.py` and `session-bridge-hook.py` publish live session metadata (`waiting`, `working`, `idle`, Kitty window ID & socket) to `~/.omp/agent/session-bridge/<pid>.json`, powering both the status bar counter and the `Ctrl+Space` overlay switcher.
+- **Session bridge** — `agy` (`statusline.py` + `session-bridge-hook.py`) and `omp` (`omp/extensions/session-bridge`) publish live session metadata (`waiting`, `working`, `idle`, Kitty window ID & socket) to `~/.omp/agent/session-bridge/<pid>.json`, powering the status bar counter, `omp`'s `/sheesh` & below-editor widget, and Kitty's `Ctrl+Space` overlay switcher.
+
+---
+
+## Session Bridge (`agy` ↔ `omp` ↔ Kitty)
+
+All active `agy` and `omp` sessions share a lightweight file-based protocol at `~/.omp/agent/session-bridge/<pid>.json`:
+
+- **`agy` integration (`agy/statusline.py`, `agy/session-bridge-hook.py`, `agy/hooks.json`)**:
+  - `statusline.py` tracks live `working`, `idle`, and `waiting` states, detects whether the session's Kitty pane is focused, cleans stale PIDs via `/proc/<pid>/stat` start-time checks, and renders `<N> waiting · <working>/<total>` on line 2.
+  - `session-bridge-hook.py` hooks `PreToolUse` / `PostToolUse` (`ask_question`) and `Stop` so unanswered prompts stay marked `waiting` even when focused.
+- **`omp` extension (`omp/extensions/session-bridge/`)**:
+  - Exposes `/sheesh` (interactive session picker), `/waiting-refresh`, `Ctrl+Space` inside `omp`, and a live right-aligned `belowEditor` widget matching `agy`'s counter.
+- **Kitty overlay switcher (`kitty/session-bridge-switcher.py`)**:
+  - Mapped globally to `Ctrl+Space` in `hyperagy.conf`, launching an `fzf` overlay sorted by `waiting → working → idle` that focuses the target Kitty window across tabs and OS windows.
 
 ---
 
@@ -141,10 +158,15 @@ hyperagy/
 │   ├── hyperagy.conf               # Kitty keybinding snippet (included from kitty.conf)
 │   └── session-bridge-switcher.py  # Ctrl+Space overlay to jump between live sessions
 ├── agy/
-│   ├── statusline.py               # Dark-Sakura 2-line status bar + session-bridge publisher
-│   └── session-bridge-hook.py      # Hook handler for waiting/working/idle session states
+│   ├── hooks.json                    # Lifecycle hook config (PreToolUse/PostToolUse/Stop)
+│   ├── statusline.py                 # Dark-Sakura 2-line status bar + session-bridge publisher
+│   └── session-bridge-hook.py        # Hook handler for waiting/working/idle session states
+├── omp/
+│   └── extensions/
+│       └── session-bridge/           # Oh My Pi TypeScript extension (/sheesh, widget, Ctrl+Space)
 ├── tests/
-│   └── test_app_shortcut.py        # Stdlib unittest suite for prompt, status & effort logic
+│   ├── test_app_shortcut.py          # Stdlib unittest suite for prompt, status & effort logic
+│   └── test_session_bridge.py        # Stdlib unittest suite for hook, hooks.json & switcher
 ├── install.sh                      # Idempotent symlink installer + live Kitty reload
 └── LICENSE                         # MIT
 ```
@@ -153,10 +175,11 @@ hyperagy/
 
 ## Development & Tests
 
-Run the unit test suite (no external dependencies required):
+Run the unit test suites:
 
 ```bash
 python3 -m unittest discover -s tests -v
+bun test omp/extensions/session-bridge
 ```
 
 ---

@@ -119,6 +119,13 @@ def query_kitty_focused(socket_path: str, window_id: int) -> bool | None:
     return None
 
 
+def emit_ok(event: str) -> None:
+    if event == "PreToolUse":
+        sys.stdout.write('{"decision": "allow"}\n')
+    else:
+        sys.stdout.write("{}\n")
+
+
 def main() -> None:
     try:
         raw = sys.stdin.read()
@@ -126,25 +133,27 @@ def main() -> None:
     except Exception:
         payload = {}
 
+    event = str(payload.get("hookEventName") or "")
+
     wid = os.environ.get("KITTY_WINDOW_ID")
     sock = os.environ.get("KITTY_LISTEN_ON")
     kpid = os.environ.get("KITTY_PID")
     if not (wid and sock and kpid):
-        sys.stdout.write("{}\n")
+        emit_ok(event)
         return
 
     try:
         win_id = int(wid)
         kitty_pid = int(kpid)
     except ValueError:
-        sys.stdout.write("{}\n")
+        emit_ok(event)
         return
 
     agy_proc = find_agy_process()
     if agy_proc is None:
         agy_proc = find_existing_bridge_for_window(sock, win_id)
     if agy_proc is None:
-        sys.stdout.write("{}\n")
+        emit_ok(event)
         return
 
     agy_pid, agy_start = agy_proc
@@ -157,7 +166,6 @@ def main() -> None:
     except Exception:
         prev = {}
 
-    event = payload.get("hookEventName") or ""
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
     new_state = prev.get("state", "idle")
@@ -184,7 +192,7 @@ def main() -> None:
                 waiting_since = now_iso
             wait_reason = "completion"
     else:
-        sys.stdout.write("{}\n")
+        emit_ok(event)
         return
 
     cwd = payload.get("cwd") or prev.get("cwd") or os.getcwd()
@@ -218,7 +226,7 @@ def main() -> None:
     except Exception:
         pass
 
-    sys.stdout.write("{}\n")
+    emit_ok(event)
 
 
 if __name__ == "__main__":

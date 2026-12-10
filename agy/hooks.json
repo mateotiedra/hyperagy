@@ -1,0 +1,35 @@
+{
+  "session-bridge": {
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.gemini/antigravity-cli/session-bridge-hook.py",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.gemini/antigravity-cli/session-bridge-hook.py",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.gemini/antigravity-cli/session-bridge-hook.py",
+        "timeout": 3
+      }
+    ]
+  }
+}
