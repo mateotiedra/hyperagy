@@ -151,6 +151,51 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "low"), "medium")
         self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "high"), "low")
 
+    def test_orchestrator_statusline_parsing(self) -> None:
+        custom_orch = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[default]  ─7%──────────────────────|──────────────────────1M─  Orchestrator (Neon)\n"
+        )
+        self.assertEqual(
+            app_shortcut._parse_agy_status(custom_orch),
+            {"mode": "default", "model": "Orchestrator (Neon)"},
+        )
+
+        builtin_orch = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────────────────────────────────── ctx 40.6k/1M ──\n"
+            "esc to cancel                                                     Orchestrator (Neon)\n"
+        )
+        self.assertEqual(
+            app_shortcut._parse_agy_status(builtin_orch),
+            {"mode": "default", "model": "Orchestrator (Neon)"},
+        )
+
+    def test_model_cycling(self) -> None:
+        models = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator"]
+        self.assertEqual(app_shortcut._next_model("Gemini 4 Neon", models), "Gemini 4 Carbon")
+        self.assertEqual(app_shortcut._next_model("Gemini 4 Carbon", models), "Gemini 4 Hydrogen")
+        self.assertEqual(app_shortcut._next_model("Gemini 4 Hydrogen", models), "Orchestrator")
+        self.assertEqual(app_shortcut._next_model("Orchestrator", models), "Gemini 4 Neon")
+        self.assertEqual(app_shortcut._next_model("Orchestrator (Neon)", models), "Gemini 4 Neon")
+        self.assertEqual(app_shortcut._next_model("Claude Opus 5.5", models), "Gemini 4 Neon")
+
+    def test_manual_stash_toggle(self) -> None:
+        # 1. Stash non-empty draft
+        self.assertEqual(app_shortcut._compute_stash_toggle("draft A", ""), ("draft A", ""))
+        # 2. Unstash back into empty prompt
+        self.assertEqual(app_shortcut._compute_stash_toggle("", "draft A"), ("", "draft A"))
+        # 3. Swap draft B with stashed draft A
+        self.assertEqual(
+            app_shortcut._compute_stash_toggle("draft B", "draft A"),
+            ("draft B", "draft A"),
+        )
+        # 4. Both empty -> no-op (caller forwards fallback key)
+        self.assertEqual(app_shortcut._compute_stash_toggle("", ""), ("", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

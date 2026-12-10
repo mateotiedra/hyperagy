@@ -14,14 +14,20 @@ Arguments:
                                           or toggle back to the previous mode if already active
                     - `agy-cycle-effort`: cycle agy's thinking/effort level via `/effort <next>`
                                           (stashing and restoring any draft prompt text)
+                    - `agy-cycle-model`:  cycle agy's active model through a `|`-separated list
+                                          via `/model` picker search (stashing & restoring draft)
+                    - `agy-stash`:        toggle-stash the current agy prompt draft (stash & clear,
+                                          unstash on next press, or swap if both are non-empty)
                     - `text`:             inject payload text without Enter
                     - `key`:              send one or more key chords via send_key
-    payload       Text, mode name, or key chords (multiple args joined with spaces for cmd/text).
+    payload       Text, mode name, `|`-separated model list, or key chords.
 
 Examples:
-    map alt+m     kitten app_shortcut.py agy alt+m     stash-cmd /model
-    map ctrl+p    kitten app_shortcut.py agy ctrl+p    agy-mode plan
-    map shift+tab kitten app_shortcut.py agy shift+tab agy-cycle-effort
+    map alt+m        kitten app_shortcut.py agy alt+m        stash-cmd /model
+    map ctrl+shift+p kitten app_shortcut.py agy ctrl+shift+p agy-mode plan
+    map ctrl+p       kitten app_shortcut.py agy ctrl+p       agy-cycle-model Gemini 4 Neon|Gemini 4 Carbon|Gemini 4 Hydrogen|Orchestrator
+    map shift+tab    kitten app_shortcut.py agy shift+tab    agy-cycle-effort
+    map alt+x        kitten app_shortcut.py agy alt+x        agy-stash
 """
 
 from __future__ import annotations
@@ -47,6 +53,17 @@ _MODE_MAX_STEPS = 5
 _EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 _EFFORT_OPTIMISTIC_TTL_S = 2.0
 
+_DEFAULT_MODEL_CYCLE = (
+    "Gemini 4 Neon",
+    "Gemini 4 Carbon",
+    "Gemini 4 Hydrogen",
+    "Orchestrator",
+)
+_MODEL_OPTIMISTIC_TTL_S = 3.0
+_MODEL_PICKER_WAIT_S = 2.0
+_MODEL_FILTER_WAIT_S = 1.2
+_MODEL_CYCLE_TIMEOUT_S = 15.0
+
 _CUSTOM_MODE_RE = re.compile(r"\[(default|accept-edits|auto|plan)\]")
 _BUILTIN_MODE_RE = re.compile(r"(?:^|\s)(accept-edits|auto|plan)\s*·")
 _CUSTOM_MODEL_EFFORT_RE = re.compile(
@@ -55,6 +72,13 @@ _CUSTOM_MODEL_EFFORT_RE = re.compile(
 )
 _BUILTIN_MODEL_EFFORT_RE = re.compile(
     r"(?:·|^)\s*([A-Za-z0-9][A-Za-z0-9 ._-]*?)\s*·\s*(none|minimal|low|medium|high|xhigh|max)\s*$",
+    re.I,
+)
+_CUSTOM_MODEL_ONLY_RE = re.compile(
+    r"[─━|]\d*[kKmM]?─\s{2,}([A-Za-z0-9][A-Za-z0-9 ._()/-]*?)\s*$"
+)
+_BUILTIN_ORCHESTRATOR_RE = re.compile(
+    r"(?:·|\s{4,})\s*(Orchestrator(?:\s*\([^)]+\))?)\s*$",
     re.I,
 )
 
@@ -184,8 +208,13 @@ def _parse_agy_status(screen_text: str) -> dict[str, str]:
                     info["model"] = eb.group(1).strip()
                     info["effort"] = eb.group(2).lower()
 
+        if "model" not in info:
+            mo = _CUSTOM_MODEL_ONLY_RE.search(ln) or _BUILTIN_ORCHESTRATOR_RE.search(ln)
+            if mo:
+                info["model"] = mo.group(1).strip()
+
     # Built-in status line omits mode name when in default mode.
-    if "mode" not in info and "effort" in info:
+    if "mode" not in info and ("effort" in info or "model" in info):
         info["mode"] = "default"
 
     return info
@@ -266,6 +295,26 @@ def _cancel_mode_timer(boss: Any, window_id: int) -> None:
     timer_id = timers.pop(window_id, None)
     if timer_id is not None:
         remove_timer(timer_id)
+
+
+def _cancel_clear_timer(boss: Any, window_id: int) -> None:
+    from kitty.fast_data_types import remove_timer
+
+    timers = _boss_store(boss, "_app_shortcut_clear_timers")
+    timer_id = timers.pop(window_id, None)
+    if timer_id is not None:
+        remove_timer(timer_id)
+
+
+def _compute_stash_toggle(draft: str, existing_stash: str) -> tuple[str, str]:
+    """Return (new_stash, text_to_restore) for manual prompt stash toggling."""
+    if draft and not existing_stash:
+        return draft, ""
+    if not draft and existing_stash:
+        return "", existing_stash
+    if draft and existing_stash:
+        return draft, existing_stash
+    return "", ""
 
 
 def _run_stash_cmd(
@@ -458,6 +507,189 @@ def _run_agy_cycle_effort(
     _run_stash_cmd(boss, window, apps, fallback_key, f"/effort {target_effort}")
 
 
+def _next_model(current_model: str, models: list[str]) -> str:
+    cur = current_model.strip().lower()
+    if cur:
+        for i, m in enumerate(models):
+            if m.strip().lower() == cur:
+                return models[(i + 1) % len(models)]
+        best_idx = -1
+        best_len = -1
+        for i, m in enumerate(models):
+            ml = m.strip().lower()
+            if (cur.startswith(ml + " ") or cur.startswith(ml + "(")) and len(ml) > best_len:
+                best_idx = i
+                best_len = len(ml)
+        if best_idx >= 0:
+            return models[(best_idx + 1) % len(models)]
+    return models[0]
+
+
+def _run_agy_cycle_model(
+    boss: Any, window: Any, apps: set[str], fallback_key: str, models: list[str]
+) -> None:
+    from kitty.fast_data_types import add_timer
+
+    screen_text = window.as_text()
+    visible, draft, line_count = _parse_agy_prompt(
+        screen_text, window.as_text(as_ansi=True)
+    )
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    current_model = _parse_agy_status(screen_text).get("model", "")
+    window_id = window.id
+    now = time.monotonic()
+
+    optimistic = _boss_store(boss, "_app_shortcut_model_cache")
+    cached = optimistic.get(window_id)
+    if cached is not None:
+        cached_model, cached_at = cached
+        if now - cached_at <= _MODEL_OPTIMISTIC_TTL_S:
+            current_model = cached_model
+
+    target_model = _next_model(current_model, models)
+    optimistic[window_id] = (target_model, now)
+
+    inherited_draft = _cancel_stash(boss, window_id)
+    effective_draft = draft or inherited_draft
+
+    if draft:
+        _clear_prompt(window, draft, line_count)
+        initial_phase = "clearing"
+        picker_wait_started = 0.0
+    else:
+        window.write_to_child("/model")
+        window.send_key("enter")
+        initial_phase = "waiting_picker"
+        picker_wait_started = now
+
+    search_re = re.compile(rf"Search:\s*{re.escape(target_model)}", re.I)
+    row_re = re.compile(
+        rf"^\s*>\s*{re.escape(target_model)}(?:\s|$|\()", re.M | re.I
+    )
+
+    state: dict[str, Any] = {
+        "phase": initial_phase,
+        "clear_attempts": 1 if draft else 0,
+        "started_at": now,
+        "picker_wait_started": picker_wait_started,
+        "filter_sent_at": 0.0,
+    }
+
+    def on_tick(timer_id: int | None) -> None:
+        w = boss.window_id_map.get(window_id)
+        tick_now = time.monotonic()
+        if (
+            w is None
+            or w.destroyed
+            or not _matches_foreground_app(w, apps)
+            or tick_now - state["started_at"] > _MODEL_CYCLE_TIMEOUT_S
+        ):
+            _cancel_stash(boss, window_id)
+            return
+
+        scr = w.as_text()
+        ansi_scr = w.as_text(as_ansi=True)
+        vis, cur_text, cur_lines = _parse_agy_prompt(scr, ansi_scr)
+        phase = state["phase"]
+
+        if phase == "clearing":
+            if vis and not cur_text:
+                w.write_to_child("/model")
+                w.send_key("enter")
+                state["phase"] = "waiting_picker"
+                state["picker_wait_started"] = tick_now
+            elif vis and state["clear_attempts"] < _MAX_CLEAR_ATTEMPTS:
+                state["clear_attempts"] += 1
+                _clear_prompt(w, cur_text, cur_lines)
+            else:
+                _cancel_stash(boss, window_id)
+            return
+
+        if phase == "waiting_picker":
+            if not vis and "Search:" in scr:
+                w.write_to_child(target_model)
+                state["phase"] = "waiting_filter"
+                state["filter_sent_at"] = tick_now
+            elif tick_now - state["picker_wait_started"] >= _MODEL_PICKER_WAIT_S:
+                _cancel_stash(boss, window_id)
+            return
+
+        if phase == "waiting_filter":
+            if search_re.search(scr) and row_re.search(scr):
+                w.send_key("enter")
+                state["phase"] = "waiting_return"
+            elif tick_now - state["filter_sent_at"] >= _MODEL_FILTER_WAIT_S:
+                w.send_key("escape")
+                state["phase"] = "waiting_return"
+            return
+
+        if phase == "waiting_return":
+            if vis:
+                if effective_draft and not cur_text:
+                    w.paste_text(effective_draft)
+                _cancel_stash(boss, window_id)
+
+    timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
+    _boss_store(boss, "_app_shortcut_stashes")[window_id] = (timer_id, effective_draft)
+
+
+def _run_agy_stash(
+    boss: Any, window: Any, apps: set[str], fallback_key: str
+) -> None:
+    from kitty.fast_data_types import add_timer
+
+    visible, draft, line_count = _read_agy_prompt(window)
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    window_id = window.id
+    manual_stashes = _boss_store(boss, "_app_shortcut_manual_stashes")
+    existing = manual_stashes.get(window_id, "")
+    new_stash, to_restore = _compute_stash_toggle(draft, existing)
+
+    if not draft and not to_restore:
+        window.send_key(fallback_key)
+        return
+
+    if new_stash:
+        manual_stashes[window_id] = new_stash
+    else:
+        manual_stashes.pop(window_id, None)
+
+    _cancel_clear_timer(boss, window_id)
+
+    if not draft:
+        window.paste_text(to_restore)
+        return
+
+    _clear_prompt(window, draft, line_count)
+    state: dict[str, Any] = {"clear_attempts": 1}
+
+    def on_tick(timer_id: int | None) -> None:
+        w = boss.window_id_map.get(window_id)
+        if w is None or w.destroyed or not _matches_foreground_app(w, apps):
+            _cancel_clear_timer(boss, window_id)
+            return
+
+        vis, cur_text, cur_lines = _read_agy_prompt(w)
+        if vis and not cur_text:
+            if to_restore:
+                w.paste_text(to_restore)
+            _cancel_clear_timer(boss, window_id)
+        elif vis and state["clear_attempts"] < _MAX_CLEAR_ATTEMPTS:
+            state["clear_attempts"] += 1
+            _clear_prompt(w, cur_text, cur_lines)
+        else:
+            _cancel_clear_timer(boss, window_id)
+
+    timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
+    _boss_store(boss, "_app_shortcut_clear_timers")[window_id] = timer_id
+
+
 @result_handler(no_ui=True)
 def handle_result(
     args: list[str], answer: str, target_window_id: int, boss: Any
@@ -489,6 +721,13 @@ def handle_result(
         _run_agy_mode(boss, window, apps, fallback_key, target_mode)
     elif mode == "agy-cycle-effort":
         _run_agy_cycle_effort(boss, window, apps, fallback_key)
+    elif mode == "agy-cycle-model":
+        models = [m.strip() for m in " ".join(payload).split("|") if m.strip()]
+        if not models:
+            models = list(_DEFAULT_MODEL_CYCLE)
+        _run_agy_cycle_model(boss, window, apps, fallback_key, models)
+    elif mode == "agy-stash":
+        _run_agy_stash(boss, window, apps, fallback_key)
     elif mode == "text" and payload:
         window.write_to_child(" ".join(payload))
     elif mode == "key" and payload:
