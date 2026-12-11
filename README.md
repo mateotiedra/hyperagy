@@ -30,8 +30,8 @@
 `hyperagy` wraps `agy` directly inside **Kitty's in-process Python API** (zero subprocess latency) to give you:
 
 - **Prompt-preserving shortcuts & manual stash** — Trigger `/model`, `/clear`, or `/effort` *even when you already have a multi-line draft typed*, or press `Alt+X` anytime to stash your current draft, clear the prompt, and unstash/swap it back with `Alt+X` later. Your draft is stashed from Kitty's screen buffer and restored via bracketed paste.
-- **One-key thinking-level cycling** — Press `Shift+Tab` to toggle `medium ↔ high` on the first press and cycle normally on subsequent presses (`low → medium → high → xhigh → low` on Neon/Hydrogen; `low → medium → high → low` on Carbon/Claude) with optimistic rapid-press handling. When **Orchestrator** is active, `Shift+Tab` opens a clean single-line Kitty effort slider overlay (preselected with the same `medium ↔ high` first-press toggle, then cycling on extra `Shift+Tab` presses) and applies the selected Planner effort via `/model` on `Shift` release or `Enter`.
-- **One-key model cycling** — Press `Ctrl+P` to cycle through `Gemini 4 Neon → Gemini 4 Carbon → Gemini 4 Hydrogen → Orchestrator` directly via `/model`, without losing your draft.
+- **One-key thinking-level cycling** — Press `Shift+Tab` to open a clean single-line Kitty effort slider overlay (preselected with a `medium ↔ high` first-press toggle, then cycling on extra `Shift+Tab` presses through `low → medium → high → xhigh → low` on Neon/Hydrogen or `low → medium → high → low` on Carbon/Claude) and apply the selected effort on `Shift` release or `Enter` (via `/effort` on standalone models, or via `/model` Planner slider on **Orchestrator**), without losing your draft.
+- **One-key model cycling** — Press `Ctrl+P` to open a clean single-line Kitty model picker overlay (preselected to the next model in `Gemini 4 Neon → Gemini 4 Carbon → Gemini 4 Hydrogen → Orchestrator`, cycling on extra `Ctrl+P` presses) and apply the selected model via `/model` on `Ctrl` release or `Enter`, without losing your draft.
 - **Instant `plan` mode toggle** — Press `Ctrl+Shift+P` to jump straight into `[plan]` mode without losing your draft; press `Ctrl+Shift+P` again to return to your previous mode.
 - **Dark-Sakura 2-line status bar** — Full-width dynamic context bar (color-coded by usage), mode badge, active model & thinking level (including Orchestrator Planner effort), git status (`+staged ?untracked`), active subagent count, and live cross-window session counters.
 - **Live session switcher** — Press `Ctrl+Space` from anywhere in Kitty to jump straight to any active `agy` (or `omp`) session, sorted by `waiting → working → idle`.
@@ -117,8 +117,8 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 | `stash-cmd` | Stash draft → clear prompt → run payload + `Enter` → restore draft | `map alt+m kitten app_shortcut.py agy alt+m stash-cmd /model` |
 | `cmd` | Inject payload + `Enter` directly | `map alt+u kitten app_shortcut.py agy alt+u cmd /usage` |
 | `agy-mode` | Step `Shift+Tab` to target mode (or toggle back if already active) | `map ctrl+shift+p kitten app_shortcut.py agy ctrl+shift+p agy-mode plan` |
-| `agy-cycle-model` | Cycle models (`\|`-separated) via `/model` picker search (with draft stash) | `map ctrl+p kitten app_shortcut.py agy ctrl+p agy-cycle-model Gemini 4 Neon\|Gemini 4 Carbon\|Gemini 4 Hydrogen\|Orchestrator` |
-| `agy-cycle-effort` | Cycle thinking level via `/effort <next>` (with draft stash) | `map shift+tab kitten app_shortcut.py agy shift+tab agy-cycle-effort` |
+| `agy-cycle-model` | Open Kitty model picker overlay and apply selected model (`\|`-separated) via `/model` (with draft stash) | `map ctrl+p kitten app_shortcut.py agy ctrl+p agy-cycle-model Gemini 4 Neon\|Gemini 4 Carbon\|Gemini 4 Hydrogen\|Orchestrator` |
+| `agy-cycle-effort` | Open Kitty effort slider overlay and apply selected level via `/effort` or Orchestrator `/model` (with draft stash) | `map shift+tab kitten app_shortcut.py agy shift+tab agy-cycle-effort` |
 | `agy-stash` | Toggle-stash current prompt draft (stash, unstash, or swap) | `map alt+x kitten app_shortcut.py agy alt+x agy-stash` |
 | `text` | Inject text without pressing `Enter` | `map alt+g kitten app_shortcut.py agy alt+g text /goal` |
 | `key` | Send one or more key chords via Kitty's `send_key` | `map alt+k kitten app_shortcut.py agy alt+k key ctrl+l` |
@@ -154,8 +154,9 @@ All active `agy` and `omp` sessions share a lightweight file-based protocol at `
 hyperagy/
 ├── kitty/
 │   ├── app_shortcut.py             # Parameterized in-process Kitty kitten for agy shortcuts
-│   ├── effort_overlay.py           # Single-line Kitty overlay effort slider for Orchestrator
+│   ├── effort_overlay.py           # Single-line Kitty overlay effort slider
 │   ├── hyperagy.conf               # Kitty keybinding snippet (included from kitty.conf)
+│   ├── model_overlay.py            # Single-line Kitty overlay model picker
 │   └── session-bridge-switcher.py  # Ctrl+Space overlay to jump between live sessions
 ├── agy/
 │   ├── hooks.json                    # Lifecycle hook config (PreToolUse/PostToolUse/Stop)

@@ -38,6 +38,7 @@ def _load_module(name: str, rel_path: str):
 
 app_shortcut = _load_module("app_shortcut", "kitty/app_shortcut.py")
 effort_overlay = _load_module("effort_overlay", "kitty/effort_overlay.py")
+model_overlay = _load_module("model_overlay", "kitty/model_overlay.py")
 statusline = _load_module("statusline", "agy/statusline.py")
 
 
@@ -188,10 +189,11 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "medium", first_press=True), "high")
         self.assertEqual(app_shortcut._next_effort("Claude Opus 5.5", "high", first_press=True), "medium")
 
-    def test_run_agy_cycle_effort_standalone_first_press_then_cycle(self) -> None:
+    def test_run_agy_cycle_effort_standalone_uses_overlay(self) -> None:
         class DummyWindow:
             def __init__(self, screen: str) -> None:
                 self.id = 42
+                self.destroyed = False
                 self.screen = screen
                 self.written: list[str] = []
                 self.keys: list[str] = []
@@ -205,9 +207,29 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             def send_key(self, key: str) -> None:
                 self.keys.append(key)
 
+        class DummyOverlay:
+            def __init__(self, oid: int = 900) -> None:
+                self.id = oid
+                self.destroyed = False
+                self.keys: list[str] = []
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
         class DummyBoss:
-            def __init__(self) -> None:
+            def __init__(self, overlay: DummyOverlay) -> None:
                 self.window_id_map: dict[int, object] = {}
+                self.calls: list[tuple[str, list[str]]] = []
+                self.callbacks: list[object] = []
+                self.overlay = overlay
+
+            def run_kitten_with_metadata(
+                self, kitten: str, args: list[str], custom_callback=None, **_kwargs
+            ):
+                self.calls.append((kitten, args))
+                self.callbacks.append(custom_callback)
+                self.window_id_map[self.overlay.id] = self.overlay
+                return self.overlay
 
         def make_screen(effort: str) -> str:
             return (
@@ -217,41 +239,49 @@ class TestAgyStatusAndEffort(unittest.TestCase):
                 f"[default]  ─7%──────────────────────|──────────────────────1M─  Gemini 4 Neon ({effort})\n"
             )
 
-        boss = DummyBoss()
-        win = DummyWindow(make_screen("high"))
-        now = 100.0
         fast_data_types = types.ModuleType("kitty.fast_data_types")
         fast_data_types.add_timer = lambda *_args, **_kwargs: 1
         fast_data_types.remove_timer = lambda *_args, **_kwargs: None
         kitty_pkg = types.ModuleType("kitty")
         kitty_pkg.fast_data_types = fast_data_types
 
+        overlay = DummyOverlay()
+        boss = DummyBoss(overlay)
+        win = DummyWindow(make_screen("high"))
+        boss.window_id_map[win.id] = win
+
         with (
             patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
-            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: now),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
         ):
-            # 1st press from high -> medium
+            # 1st press from high -> opens overlay preselecting medium (index 1)
             app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
-            # 2nd press within TTL -> cycles normally medium -> high
-            now += 0.3
-            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
-            # 3rd press within TTL -> cycles normally high -> xhigh
-            now += 0.3
-            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
-            # 4th press within TTL -> cycles normally xhigh -> low
-            now += 0.3
-            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            self.assertEqual(boss.calls, [("effort_overlay.py", ["low,medium,high,xhigh", "1"])])
 
-            self.assertEqual(
-                win.written,
-                ["/effort medium", "/effort high", "/effort xhigh", "/effort low"],
-            )
+            # Pressing Shift+Tab while overlay is open forwards shift+tab to overlay
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            self.assertEqual(overlay.keys, ["shift+tab"])
 
-            # After TTL expires with screen now showing medium -> first press toggles to high
+            # Confirming medium writes /effort medium + Enter
+            cb = boss.callbacks[-1]
+            cb({"effort": "medium"}, win.id, boss)
+            self.assertEqual(win.written, ["/effort medium"])
+            self.assertEqual(win.keys, ["enter"])
+
+            # Cancelling (None) or picking already-active effort writes nothing
+            win.written.clear()
+            win.keys.clear()
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            cb2 = boss.callbacks[-1]
+            cb2(None, win.id, boss)
+            self.assertEqual(win.written, [])
+
             win.screen = make_screen("medium")
-            now += app_shortcut._EFFORT_OPTIMISTIC_TTL_S + 0.5
             app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
-            self.assertEqual(win.written[-1], "/effort high")
+            # Optimistic cache still has medium, so preselected is high (index 2); choosing medium is a no-op
+            cb3 = boss.callbacks[-1]
+            cb3({"effort": "medium"}, win.id, boss)
+            self.assertEqual(win.written, [])
 
     def test_run_agy_cycle_effort_orchestrator_preselects_medium_high_toggle(self) -> None:
         class DummyWindow:
@@ -337,17 +367,147 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         self.assertEqual(app_shortcut._compute_stash_toggle("", ""), ("", ""))
 
     def test_orchestrator_custom_statusline_with_effort(self) -> None:
-        for effort in ("high", "xhigh"):
+        for label, effort in (
+            ("Orchestrator (Neon)", "high"),
+            ("Orchestrator (Neon)", "xhigh"),
+            ("Orchestrator (Neon/Hydrogen)", "high"),
+            ("Orchestrator (Opus/Sonnet)", "medium"),
+        ):
             screen = (
                 "──────────────────────────────────────────────────────────────────────────────────────\n"
                 ">\n"
                 "──────────────────────────────────────────────────────────────────────────────────────\n"
-                f"[default]  ─7%──────────────────────|──────────────────────1M─  Orchestrator (Neon) ({effort})\n"
+                f"[default]  ─7%──────────────────────|──────────────────────1M─  {label} ({effort})\n"
             )
             self.assertEqual(
                 app_shortcut._parse_agy_status(screen),
-                {"mode": "default", "model": "Orchestrator (Neon)", "effort": effort},
+                {"mode": "default", "model": label, "effort": effort},
             )
+
+    def test_orchestrator_effort_levels_and_settings_fallback(self) -> None:
+        self.assertEqual(
+            app_shortcut._effort_levels_for_model("Orchestrator (Opus/Hydrogen)", "high"),
+            ["low", "medium", "high"],
+        )
+        self.assertEqual(
+            app_shortcut._effort_levels_for_model("Orchestrator (Neon/Hydrogen)", "high"),
+            ["low", "medium", "high", "xhigh"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "settings.json"
+            sp.write_text(
+                json.dumps(
+                    {
+                        "orchestrator": {
+                            "planner": "Gemini 4 Neon (XHigh)",
+                            "executor": "Gemini 4 Hydrogen (Medium)",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                app_shortcut._read_orchestrator_effort("Orchestrator (Neon/Hydrogen)", sp),
+                "xhigh",
+            )
+            self.assertEqual(
+                app_shortcut._read_orchestrator_effort("Orchestrator (Carbon)", sp),
+                "xhigh",
+            )
+
+    def test_run_agy_cycle_model_uses_overlay(self) -> None:
+        class DummyWindow:
+            def __init__(self, screen: str) -> None:
+                self.id = 55
+                self.destroyed = False
+                self.screen = screen
+                self.written: list[str] = []
+                self.keys: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screen
+
+            def write_to_child(self, text: str) -> None:
+                self.written.append(text)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+        class DummyOverlay:
+            def __init__(self, oid: int = 901) -> None:
+                self.id = oid
+                self.destroyed = False
+                self.keys: list[str] = []
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+        class DummyBoss:
+            def __init__(self, overlay: DummyOverlay) -> None:
+                self.window_id_map: dict[int, object] = {}
+                self.calls: list[tuple[str, list[str]]] = []
+                self.callbacks: list[object] = []
+                self.overlay = overlay
+
+            def run_kitten_with_metadata(
+                self, kitten: str, args: list[str], custom_callback=None, **_kwargs
+            ):
+                self.calls.append((kitten, args))
+                self.callbacks.append(custom_callback)
+                self.window_id_map[self.overlay.id] = self.overlay
+                return self.overlay
+
+        screen = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[default]  ─7%──────────────────────|──────────────────────1M─  Gemini 4 Neon (medium)\n"
+        )
+        models = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator"]
+
+        fast_data_types = types.ModuleType("kitty.fast_data_types")
+        fast_data_types.add_timer = lambda *_args, **_kwargs: 1
+        fast_data_types.remove_timer = lambda *_args, **_kwargs: None
+        kitty_pkg = types.ModuleType("kitty")
+        kitty_pkg.fast_data_types = fast_data_types
+
+        overlay = DummyOverlay()
+        boss = DummyBoss(overlay)
+        win = DummyWindow(screen)
+        boss.window_id_map[win.id] = win
+
+        with (
+            patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+        ):
+            # 1st press on Gemini 4 Neon -> opens overlay preselecting Gemini 4 Carbon (index 1)
+            app_shortcut._run_agy_cycle_model(boss, win, {"agy"}, "ctrl+p", models)
+            self.assertEqual(
+                boss.calls,
+                [("model_overlay.py", ["Gemini 4 Neon|Gemini 4 Carbon|Gemini 4 Hydrogen|Orchestrator", "1"])],
+            )
+
+            # Pressing Ctrl+P while overlay is open forwards ctrl+p to overlay
+            app_shortcut._run_agy_cycle_model(boss, win, {"agy"}, "ctrl+p", models)
+            self.assertEqual(overlay.keys, ["ctrl+p"])
+
+            # Cancelling writes nothing
+            cb = boss.callbacks[-1]
+            cb(None, win.id, boss)
+            self.assertEqual(win.written, [])
+
+            # Choosing current model (Gemini 4 Neon) writes nothing
+            app_shortcut._run_agy_cycle_model(boss, win, {"agy"}, "ctrl+p", models)
+            cb2 = boss.callbacks[-1]
+            cb2({"model": "Gemini 4 Neon"}, win.id, boss)
+            self.assertEqual(win.written, [])
+
+            # Confirming Orchestrator opens /model picker via _apply_model_selection
+            app_shortcut._run_agy_cycle_model(boss, win, {"agy"}, "ctrl+p", models)
+            cb3 = boss.callbacks[-1]
+            with patch.object(app_shortcut, "_apply_model_selection") as apply_mock:
+                cb3({"model": "Orchestrator"}, win.id, boss)
+                apply_mock.assert_called_once_with(boss, win, {"agy"}, "Orchestrator")
 
     def test_is_orchestrator_model_and_step_direction(self) -> None:
         self.assertTrue(app_shortcut._is_orchestrator_model("Orchestrator"))
@@ -477,6 +637,27 @@ class TestEffortOverlayRendering(unittest.TestCase):
             effort_overlay.render_effort_line(levels, 2, ansi=False),
             "Effort    ●━━━━━━━●━━━━━━━◉    high  ",
         )
+
+
+class TestModelOverlayRendering(unittest.TestCase):
+    def test_full_line_and_ansi_stripping(self) -> None:
+        models = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator"]
+        plain = model_overlay.render_model_line(models, 1, ansi=False)
+        self.assertEqual(
+            plain,
+            "Model    ○ Gemini 4 Neon   ◉ Gemini 4 Carbon   ○ Gemini 4 Hydrogen   ○ Orchestrator",
+        )
+        styled = model_overlay.render_model_line(models, 1, ansi=True)
+        self.assertIn("\033[", styled)
+        self.assertEqual(statusline.ANSI_RE.sub("", styled), plain)
+
+    def test_compact_fallback_when_narrow(self) -> None:
+        models = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator"]
+        plain = model_overlay.render_model_line(models, 2, ansi=False, max_cols=40)
+        self.assertEqual(plain, "Model    ◂  ◉ Gemini 4 Hydrogen  ▸  (3/4)")
+        styled = model_overlay.render_model_line(models, 2, ansi=True, max_cols=40)
+        self.assertIn("\033[", styled)
+        self.assertEqual(statusline.ANSI_RE.sub("", styled), plain)
 
 
 if __name__ == "__main__":

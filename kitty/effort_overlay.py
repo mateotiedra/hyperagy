@@ -1,4 +1,4 @@
-"""Single-line Kitty overlay effort picker for Orchestrator."""
+"""Single-line Kitty overlay effort picker for agy."""
 
 from __future__ import annotations
 

@@ -84,7 +84,7 @@ _OVERLAY_MARKERS = (
 _CUSTOM_MODE_RE = re.compile(r"\[(default|accept-edits|auto|plan)\]")
 _BUILTIN_MODE_RE = re.compile(r"(?:^|\s)(accept-edits|auto|plan)\s*·")
 _CUSTOM_MODEL_EFFORT_RE = re.compile(
-    r"(?:^|\s{2,})((?:[A-Za-z0-9._()-]| (?! ))+?)\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$",
+    r"(?:^|\s{2,})((?:[A-Za-z0-9._()/-]| (?! ))+?)\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$",
     re.I,
 )
 _BUILTIN_MODEL_EFFORT_RE = re.compile(
@@ -245,7 +245,12 @@ def _parse_agy_status(screen_text: str) -> dict[str, str]:
 
 
 def _effort_levels_for_model(model_name: str, current_effort: str) -> list[str]:
-    lower = model_name.lower()
+    target = model_name
+    if _is_orchestrator_model(model_name):
+        m = re.search(r"\(([^)]+)\)\s*$", model_name.strip())
+        if m:
+            target = m.group(1).split("/", 1)[0].strip()
+    lower = target.lower()
     if any(tok in lower for tok in ("neon", "hydrogen")):
         levels = ["low", "medium", "high", "xhigh"]
     else:
@@ -288,9 +293,7 @@ def _read_orchestrator_effort(
     except Exception:
         planner = ""
 
-    hint_match = re.search(r"\(([^)]+)\)\s*$", model_name)
-    hint = hint_match.group(1).strip() if hint_match else ""
-    if planner and (not hint or hint.lower() in planner.lower()):
+    if planner:
         m = _EFFORT_PAREN_RE.search(planner) or _EFFORT_SUFFIX_RE.search(planner)
         if m:
             return m.group(1).lower()
@@ -722,62 +725,9 @@ def _run_agy_cycle_effort(
     status = _parse_agy_status(screen_text)
     model_name = status.get("model", "")
     screen_effort = status.get("effort", "")
+    is_orch = _is_orchestrator_model(model_name)
 
-    if _is_orchestrator_model(model_name):
-        now = time.monotonic()
-        optimistic = _boss_store(boss, "_app_shortcut_effort_cache")
-        cached = optimistic.get(window_id)
-        current_effort = ""
-        if cached is not None:
-            cached_model, cached_effort, cached_at = cached
-            if (
-                cached_model == model_name
-                and now - cached_at <= _MODEL_OPTIMISTIC_TTL_S
-            ):
-                current_effort = cached_effort
-        if not current_effort:
-            current_effort = screen_effort or _read_orchestrator_effort(model_name)
-
-        levels = _effort_levels_for_model(model_name, current_effort)
-        initial_target = _next_effort(model_name, current_effort, first_press=True)
-        preselected_idx = (
-            levels.index(initial_target) if initial_target in levels else 0
-        )
-
-        def on_overlay_done(data: Any, target_wid: int, b: Any) -> None:
-            _boss_store(b, "_app_shortcut_effort_overlays").pop(target_wid, None)
-            chosen = (
-                str(data.get("effort") or "").strip().lower()
-                if isinstance(data, dict)
-                else ""
-            )
-            if not chosen or chosen == current_effort:
-                return
-            w = b.window_id_map.get(target_wid)
-            if w is None or w.destroyed or not _matches_foreground_app(w, apps):
-                return
-            _boss_store(b, "_app_shortcut_effort_cache")[target_wid] = (
-                model_name,
-                chosen,
-                time.monotonic(),
-            )
-            _apply_orchestrator_effort(b, w, apps, fallback_key, chosen)
-
-        def on_overlay_removed(target_wid: int, b: Any) -> None:
-            _boss_store(b, "_app_shortcut_effort_overlays").pop(target_wid, None)
-
-        overlay_win = boss.run_kitten_with_metadata(
-            "effort_overlay.py",
-            args=[",".join(levels), str(preselected_idx)],
-            window=window,
-            custom_callback=on_overlay_done,
-            action_on_removal=on_overlay_removed,
-        )
-        if overlay_win is not None:
-            overlays[window_id] = overlay_win.id
-        return
-
-    if not screen_effort:
+    if not is_orch and not screen_effort:
         # Model has fixed reasoning effort or status line wasn't readable; open /effort picker.
         _run_stash_cmd(boss, window, apps, fallback_key, "/effort")
         return
@@ -785,70 +735,96 @@ def _run_agy_cycle_effort(
     now = time.monotonic()
     optimistic = _boss_store(boss, "_app_shortcut_effort_cache")
     cached = optimistic.get(window_id)
-
-    current_effort = screen_effort
-    is_continuing_cycle = False
+    ttl = _MODEL_OPTIMISTIC_TTL_S if is_orch else _EFFORT_OPTIMISTIC_TTL_S
+    current_effort = ""
     if cached is not None:
         cached_model, cached_effort, cached_at = cached
-        if (
-            cached_model == model_name
-            and now - cached_at <= _EFFORT_OPTIMISTIC_TTL_S
-        ):
+        if cached_model == model_name and now - cached_at <= ttl:
             current_effort = cached_effort
-            is_continuing_cycle = True
+    if not current_effort:
+        current_effort = (
+            (screen_effort or _read_orchestrator_effort(model_name))
+            if is_orch
+            else screen_effort
+        )
 
-    target_effort = _next_effort(
-        model_name, current_effort, first_press=not is_continuing_cycle
+    levels = _effort_levels_for_model(model_name, current_effort)
+    initial_target = _next_effort(model_name, current_effort, first_press=True)
+    preselected_idx = (
+        levels.index(initial_target) if initial_target in levels else 0
     )
-    optimistic[window_id] = (model_name, target_effort, now)
-    _run_stash_cmd(boss, window, apps, fallback_key, f"/effort {target_effort}")
+
+    def on_overlay_done(data: Any, target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_effort_overlays").pop(target_wid, None)
+        chosen = (
+            str(data.get("effort") or "").strip().lower()
+            if isinstance(data, dict)
+            else ""
+        )
+        if not chosen or chosen == current_effort:
+            return
+        w = b.window_id_map.get(target_wid)
+        if w is None or w.destroyed or not _matches_foreground_app(w, apps):
+            return
+        _boss_store(b, "_app_shortcut_effort_cache")[target_wid] = (
+            model_name,
+            chosen,
+            time.monotonic(),
+        )
+        if is_orch:
+            _apply_orchestrator_effort(b, w, apps, fallback_key, chosen)
+        else:
+            _run_stash_cmd(b, w, apps, fallback_key, f"/effort {chosen}")
+
+    def on_overlay_removed(target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_effort_overlays").pop(target_wid, None)
+
+    overlay_win = boss.run_kitten_with_metadata(
+        "effort_overlay.py",
+        args=[",".join(levels), str(preselected_idx)],
+        window=window,
+        custom_callback=on_overlay_done,
+        action_on_removal=on_overlay_removed,
+    )
+    if overlay_win is not None:
+        overlays[window_id] = overlay_win.id
+
+
+def _match_model_in_list(current_model: str, models: list[str]) -> str | None:
+    cur = current_model.strip().lower()
+    if not cur or not models:
+        return None
+    for m in models:
+        if m.strip().lower() == cur:
+            return m
+    best_match: str | None = None
+    best_len = -1
+    for m in models:
+        ml = m.strip().lower()
+        if (cur.startswith(ml + " ") or cur.startswith(ml + "(")) and len(ml) > best_len:
+            best_match = m
+            best_len = len(ml)
+    return best_match
 
 
 def _next_model(current_model: str, models: list[str]) -> str:
-    cur = current_model.strip().lower()
-    if cur:
-        for i, m in enumerate(models):
-            if m.strip().lower() == cur:
-                return models[(i + 1) % len(models)]
-        best_idx = -1
-        best_len = -1
-        for i, m in enumerate(models):
-            ml = m.strip().lower()
-            if (cur.startswith(ml + " ") or cur.startswith(ml + "(")) and len(ml) > best_len:
-                best_idx = i
-                best_len = len(ml)
-        if best_idx >= 0:
-            return models[(best_idx + 1) % len(models)]
+    matched = _match_model_in_list(current_model, models)
+    if matched is not None:
+        return models[(models.index(matched) + 1) % len(models)]
     return models[0]
 
 
-def _run_agy_cycle_model(
-    boss: Any, window: Any, apps: set[str], fallback_key: str, models: list[str]
+def _apply_model_selection(
+    boss: Any, window: Any, apps: set[str], target_model: str
 ) -> None:
     from kitty.fast_data_types import add_timer
 
-    screen_text = window.as_text()
-    visible, draft, line_count = _parse_agy_prompt(
-        screen_text, window.as_text(as_ansi=True)
-    )
+    visible, draft, line_count = _read_agy_prompt(window)
     if not visible:
-        window.send_key(fallback_key)
         return
 
-    current_model = _parse_agy_status(screen_text).get("model", "")
     window_id = window.id
     now = time.monotonic()
-
-    optimistic = _boss_store(boss, "_app_shortcut_model_cache")
-    cached = optimistic.get(window_id)
-    if cached is not None:
-        cached_model, cached_at = cached
-        if now - cached_at <= _MODEL_OPTIMISTIC_TTL_S:
-            current_model = cached_model
-
-    target_model = _next_model(current_model, models)
-    optimistic[window_id] = (target_model, now)
-
     inherited_draft = _cancel_stash(boss, window_id)
     effective_draft = draft or inherited_draft
 
@@ -931,6 +907,70 @@ def _run_agy_cycle_model(
 
     timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
     _boss_store(boss, "_app_shortcut_stashes")[window_id] = (timer_id, effective_draft)
+
+
+def _run_agy_cycle_model(
+    boss: Any, window: Any, apps: set[str], fallback_key: str, models: list[str]
+) -> None:
+    overlays = _boss_store(boss, "_app_shortcut_model_overlays")
+    window_id = window.id
+    existing_overlay_id = overlays.get(window_id)
+    if existing_overlay_id is not None:
+        overlay_win = boss.window_id_map.get(existing_overlay_id)
+        if overlay_win is not None and not overlay_win.destroyed:
+            overlay_win.send_key("ctrl+p")
+            return
+        overlays.pop(window_id, None)
+
+    screen_text = window.as_text()
+    visible, _, _ = _parse_agy_prompt(screen_text)
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    current_model = _parse_agy_status(screen_text).get("model", "")
+    now = time.monotonic()
+    optimistic = _boss_store(boss, "_app_shortcut_model_cache")
+    cached = optimistic.get(window_id)
+    if cached is not None:
+        cached_model, cached_at = cached
+        if now - cached_at <= _MODEL_OPTIMISTIC_TTL_S:
+            current_model = cached_model
+
+    matched_current = _match_model_in_list(current_model, models)
+    initial_target = _next_model(current_model, models)
+    preselected_idx = models.index(initial_target) if initial_target in models else 0
+
+    def on_overlay_done(data: Any, target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_model_overlays").pop(target_wid, None)
+        chosen = (
+            str(data.get("model") or "").strip() if isinstance(data, dict) else ""
+        )
+        if not chosen or (
+            matched_current and chosen.lower() == matched_current.lower()
+        ):
+            return
+        w = b.window_id_map.get(target_wid)
+        if w is None or w.destroyed or not _matches_foreground_app(w, apps):
+            return
+        _boss_store(b, "_app_shortcut_model_cache")[target_wid] = (
+            chosen,
+            time.monotonic(),
+        )
+        _apply_model_selection(b, w, apps, chosen)
+
+    def on_overlay_removed(target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_model_overlays").pop(target_wid, None)
+
+    overlay_win = boss.run_kitten_with_metadata(
+        "model_overlay.py",
+        args=["|".join(models), str(preselected_idx)],
+        window=window,
+        custom_callback=on_overlay_done,
+        action_on_removal=on_overlay_removed,
+    )
+    if overlay_win is not None:
+        overlays[window_id] = overlay_win.id
 
 
 def _run_agy_stash(
