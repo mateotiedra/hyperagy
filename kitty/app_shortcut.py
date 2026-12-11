@@ -86,8 +86,9 @@ _OVERLAY_MARKERS = (
 
 _CUSTOM_MODE_RE = re.compile(r"\[(default|accept-edits|auto|plan)\]")
 _BUILTIN_MODE_RE = re.compile(r"(?:^|\s)(accept-edits|auto|plan)\s*·")
+_EFFORT_LEVEL_PAT = r"(?:none|minimal|low|medium|high|xhigh|max)"
 _CUSTOM_MODEL_EFFORT_RE = re.compile(
-    r"(?:^|\s{2,})((?:[A-Za-z0-9._()/-]| (?! ))+?)\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$",
+    rf"(?:^|\s{{2,}})((?:[A-Za-z0-9._()/-]| (?! ))+?)\s*\(({_EFFORT_LEVEL_PAT})(?:/{_EFFORT_LEVEL_PAT})?\)\s*$",
     re.I,
 )
 _BUILTIN_MODEL_EFFORT_RE = re.compile(

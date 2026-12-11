@@ -589,14 +589,17 @@ def compact_model_label(model: str) -> str:
     return re.sub(r"[\s-]+[\d.]+$", "", s).strip()
 
 
+def _extract_effort(model_str: str) -> str:
+    """Extract normalized effort level from a model string, or '' if absent."""
+    if not model_str:
+        return ""
+    m = _EFFORT_PAREN_RE.search(model_str) or _EFFORT_SUFFIX_RE.search(model_str)
+    return m.group(1).lower() if m else ""
+
+
 def read_orchestrator_effort(model_name: str, settings_path: Path | None = None) -> str:
     """Return configured Planner effort for Orchestrator from agy settings (default 'high')."""
-    planner = read_orchestrator_planner(settings_path)
-    if planner:
-        m = _EFFORT_PAREN_RE.search(planner) or _EFFORT_SUFFIX_RE.search(planner)
-        if m:
-            return m.group(1).lower()
-    return "high"
+    return _extract_effort(read_orchestrator_planner(settings_path)) or "high"
 
 
 def format_model(model: dict[str, Any] | None, *, settings_path: Path | None = None) -> str:
@@ -605,12 +608,22 @@ def format_model(model: dict[str, Any] | None, *, settings_path: Path | None = N
     name = str(model.get("display_name") or model.get("id") or "")
     effort = str(model.get("effort") or "").lower()
     if name.lower().startswith("orchestrator"):
-        roles = (read_orchestrator_role(r, settings_path) for r in ("planner", "executor"))
-        labels = [x for x in (compact_model_label(m) for m in roles if m) if x]
+        planner = read_orchestrator_role("planner", settings_path)
+        executor = read_orchestrator_role("executor", settings_path)
+        labels = [x for x in (compact_model_label(m) for m in (planner, executor) if m) if x]
         if labels:
             name = f"Orchestrator ({'/'.join(labels)})"
         if not effort:
-            effort = read_orchestrator_effort(name, settings_path=settings_path)
+            planner_effort = _extract_effort(planner)
+            executor_effort = _extract_effort(executor)
+            if planner and executor:
+                effort = f"{planner_effort or 'high'}/{executor_effort or 'medium'}"
+            elif planner:
+                effort = planner_effort or "high"
+            elif executor:
+                effort = executor_effort or "medium"
+            else:
+                effort = read_orchestrator_effort(name, settings_path=settings_path)
     if effort:
         name = re.sub(r"\s*\((none|minimal|low|medium|high|xhigh|max)\)\s*$", "", name, flags=re.I)
         return f"{C_PINK}{name}{RESET} {C_MAUVE}({effort}){RESET}"

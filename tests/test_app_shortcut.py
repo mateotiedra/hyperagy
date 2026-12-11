@@ -367,11 +367,13 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         self.assertEqual(app_shortcut._compute_stash_toggle("", ""), ("", ""))
 
     def test_orchestrator_custom_statusline_with_effort(self) -> None:
-        for label, effort in (
-            ("Orchestrator (Neon)", "high"),
-            ("Orchestrator (Neon)", "xhigh"),
-            ("Orchestrator (Neon/Hydrogen)", "high"),
-            ("Orchestrator (Opus/Sonnet)", "medium"),
+        for label, effort, expected_effort in (
+            ("Orchestrator (Neon)", "high", "high"),
+            ("Orchestrator (Neon)", "xhigh", "xhigh"),
+            ("Orchestrator (Neon/Hydrogen)", "high", "high"),
+            ("Orchestrator (Opus/Sonnet)", "medium", "medium"),
+            ("Orchestrator (Neon/Hydrogen)", "medium/medium", "medium"),
+            ("Orchestrator (Neon/Hydrogen)", "xhigh/medium", "xhigh"),
         ):
             screen = (
                 "──────────────────────────────────────────────────────────────────────────────────────\n"
@@ -381,7 +383,7 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             )
             self.assertEqual(
                 app_shortcut._parse_agy_status(screen),
-                {"mode": "default", "model": label, "effort": effort},
+                {"mode": "default", "model": label, "effort": expected_effort},
             )
 
     def test_orchestrator_effort_levels_and_settings_fallback(self) -> None:
@@ -554,7 +556,11 @@ class TestStatuslineOrchestratorEffort(unittest.TestCase):
             self.assertEqual(statusline.read_orchestrator_effort("Orchestrator (Neon)", sp), "high")
             rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
             clean = statusline.ANSI_RE.sub("", rendered)
-            self.assertEqual(clean, "Orchestrator (Hydrogen) (high)")
+            self.assertEqual(clean, "Orchestrator (Hydrogen) (medium)")
+
+            sp_empty = self._write_settings(tmp, {"model": "Orchestrator (Neon)"})
+            rendered_empty = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp_empty)
+            self.assertEqual(statusline.ANSI_RE.sub("", rendered_empty), "Orchestrator (Neon) (high)")
 
     def test_reads_planner_effort_variants_and_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -593,7 +599,43 @@ class TestStatuslinePlannerLabel(unittest.TestCase):
                 encoding="utf-8",
             )
             rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
-            self.assertEqual(statusline.ANSI_RE.sub("", rendered), "Orchestrator (Opus/Sonnet) (medium)")
+            self.assertEqual(statusline.ANSI_RE.sub("", rendered), "Orchestrator (Opus/Sonnet) (medium/medium)")
+
+            sp.write_text(
+                json.dumps(
+                    {
+                        "model": "Orchestrator (Neon)",
+                        "orchestrator": {"planner": "Gemini 4 Neon (Medium)", "executor": "Gemini 4 Hydrogen (Medium)"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
+            self.assertEqual(statusline.ANSI_RE.sub("", rendered), "Orchestrator (Neon/Hydrogen) (medium/medium)")
+
+            sp.write_text(
+                json.dumps(
+                    {
+                        "model": "Orchestrator (Neon)",
+                        "orchestrator": {"planner": "Gemini 4 Neon (High)", "executor": "Gemini 4 Hydrogen (Low)"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
+            self.assertEqual(statusline.ANSI_RE.sub("", rendered), "Orchestrator (Neon/Hydrogen) (high/low)")
+
+            sp.write_text(
+                json.dumps(
+                    {
+                        "model": "Orchestrator (Neon)",
+                        "orchestrator": {"planner": "Gemini 4 Neon", "executor": "Gemini 4 Hydrogen"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rendered = statusline.format_model({"display_name": "Orchestrator (Neon)"}, settings_path=sp)
+            self.assertEqual(statusline.ANSI_RE.sub("", rendered), "Orchestrator (Neon/Hydrogen) (high/medium)")
 
             sp.write_text(
                 json.dumps({"orchestrator": {"planner": "Claude Opus 5.5 (Medium)"}}), encoding="utf-8"
