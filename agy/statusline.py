@@ -232,6 +232,29 @@ def query_kitty_focused(socket_path: str, window_id: int) -> bool | None:
     return None
 
 
+def _positive_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def has_active_background_work(payload: dict[str, Any]) -> bool:
+    """Return True when background tasks, queued inputs, or subagents are still active."""
+    if _positive_int(payload.get("task_count")) > 0:
+        return True
+    if _positive_int(payload.get("pending_input_count")) > 0:
+        return True
+    subagents = payload.get("subagents")
+    if isinstance(subagents, list):
+        for sub in subagents:
+            if isinstance(sub, dict) and sub.get("status") in ("running", "waiting"):
+                return True
+    return False
+
+
 def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
     """
     Update ~/.omp/agent/session-bridge/<agy_pid>.json and return
@@ -264,6 +287,7 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
 
                 agent_state = str(payload.get("agent_state") or "idle")
                 tool_confirm = bool(payload.get("tool_confirmation_pending"))
+                bg_active = has_active_background_work(payload)
                 now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
                 new_state = prev_state
@@ -283,17 +307,26 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
                         new_state = "working"
                         waiting_since = None
                         wait_reason = None
-                elif agent_state in ("idle", "error", "completed", "cancelled"):
+                elif agent_state == "cancelled":
+                    new_state = "idle"
+                    waiting_since = None
+                    wait_reason = None
+                elif agent_state in ("idle", "error", "completed"):
                     if prev_state == "working":
-                        focused = query_kitty_focused(sock, win_id)
-                        if focused is False:
-                            new_state = "waiting"
-                            waiting_since = now_iso
-                            wait_reason = "completion"
-                        else:
-                            new_state = "idle"
+                        if agent_state == "idle" and bg_active:
+                            new_state = "working"
                             waiting_since = None
                             wait_reason = None
+                        else:
+                            focused = query_kitty_focused(sock, win_id)
+                            if focused is False:
+                                new_state = "waiting"
+                                waiting_since = now_iso
+                                wait_reason = "completion"
+                            else:
+                                new_state = "idle"
+                                waiting_since = None
+                                wait_reason = None
                     elif prev_state == "waiting":
                         if prev_wait_reason == "input":
                             # Confirmation resolved and returned to idle
@@ -327,7 +360,18 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
                     home = str(Path.home())
                     session_name = "✦ ~" if cwd == home else f"✦ {os.path.basename(cwd) or cwd}"
 
-                conv_id = payload.get("conversation_id") or payload.get("session_id") or ""
+                has_conv_field = "conversation_id" in payload or "session_id" in payload
+                conv_id = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
+                if conv_id:
+                    root_conv_id = conv_id
+                    session_id = conv_id[:8]
+                elif has_conv_field:
+                    root_conv_id = ""
+                    session_id = f"agy-{agy_pid}"
+                else:
+                    root_conv_id = str(prev.get("agyConversationId") or "").strip()
+                    session_id = prev.get("sessionId") or f"agy-{agy_pid}"
+
                 record: dict[str, Any] = {
                     "pid": agy_pid,
                     "sessionName": session_name,
@@ -337,8 +381,10 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
                     "state": new_state,
                     "cwd": cwd,
                     "updatedAt": now_iso,
-                    "sessionId": conv_id[:8] if conv_id else prev.get("sessionId") or f"agy-{agy_pid}",
+                    "sessionId": session_id,
                 }
+                if root_conv_id:
+                    record["agyConversationId"] = root_conv_id
                 if agy_start is not None:
                     record["startTime"] = agy_start
                 if new_state == "waiting" and waiting_since:

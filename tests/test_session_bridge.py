@@ -395,6 +395,196 @@ class TestStatuslineSessionBridge(unittest.TestCase):
                     statusline_mod.write_json_atomic(target, {"pid": 4244, "state": "idle"})
             self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
 
+    def _sync_with_payload(
+        self,
+        tmp_dir: Path,
+        agy_pid: int,
+        payload: dict[str, object],
+        focused: bool | None = False,
+    ) -> tuple[tuple[int, int, int] | None, dict[str, object]]:
+        with (
+            patch.dict(os.environ, self._env(), clear=False),
+            patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
+            patch.object(statusline_mod, "find_agy_process", return_value=(agy_pid, 12345)),
+            patch.object(statusline_mod, "query_kitty_focused", return_value=focused),
+            patch.object(statusline_mod, "is_pid_alive", return_value=True),
+            patch.object(statusline_mod, "read_proc_info", return_value=("agy", "S", 1, 12345)),
+        ):
+            counts = statusline_mod.sync_session_bridge(dict(payload))
+        saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+        return counts, saved
+
+    def test_idle_with_active_background_work_stays_working_until_done(self) -> None:
+        base_record = {
+            "pid": 4246,
+            "kittyWindowId": 4,
+            "kittySocketPath": "unix:/tmp/kitty-10",
+            "kittyPid": 10,
+            "state": "working",
+            "startTime": 12345,
+        }
+        active_payloads = (
+            {"agent_state": "idle", "cwd": "/tmp", "task_count": 1},
+            {"agent_state": "idle", "cwd": "/tmp", "pending_input_count": 1},
+            {"agent_state": "idle", "cwd": "/tmp", "subagents": [{"name": "research", "status": "running"}]},
+            {"agent_state": "idle", "cwd": "/tmp", "subagents": [{"name": "research", "status": "waiting"}]},
+        )
+        for payload in active_payloads:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                (tmp_dir / "4246.json").write_text(json.dumps(base_record), encoding="utf-8")
+                counts, saved = self._sync_with_payload(tmp_dir, 4246, payload, focused=False)
+                self.assertEqual(counts, (0, 1, 1))
+                self.assertEqual(saved["state"], "working")
+                self.assertNotIn("waitingSince", saved)
+                self.assertNotIn("agyWaitReason", saved)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "4246.json").write_text(json.dumps(base_record), encoding="utf-8")
+            counts, saved = self._sync_with_payload(
+                tmp_dir,
+                4246,
+                {
+                    "agent_state": "idle",
+                    "cwd": "/tmp",
+                    "task_count": 0,
+                    "pending_input_count": 0,
+                    "subagents": [{"name": "research", "status": "completed"}],
+                },
+                focused=False,
+            )
+            self.assertEqual(counts, (1, 0, 1))
+            self.assertEqual(saved["state"], "waiting")
+            self.assertEqual(saved["agyWaitReason"], "completion")
+
+    def test_tool_confirmation_sets_waiting_even_with_background_work(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            agy_pid = 4247
+            (tmp_dir / f"{agy_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": agy_pid,
+                        "kittyWindowId": 4,
+                        "kittySocketPath": "unix:/tmp/kitty-10",
+                        "kittyPid": 10,
+                        "state": "working",
+                        "startTime": 12345,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            counts, saved = self._sync_with_payload(
+                tmp_dir,
+                agy_pid,
+                {
+                    "agent_state": "tool_use",
+                    "tool_confirmation_pending": True,
+                    "task_count": 1,
+                    "subagents": [{"name": "research", "status": "running"}],
+                    "cwd": "/tmp",
+                },
+                focused=True,
+            )
+            self.assertEqual(counts, (1, 0, 1))
+            self.assertEqual(saved["state"], "waiting")
+            self.assertEqual(saved["agyWaitReason"], "input")
+
+    def test_daemon_task_count_does_not_overwrite_waiting_or_idle(self) -> None:
+        for initial_state, expected_counts, expected_reason in (
+            ("waiting", (1, 0, 1), "completion"),
+            ("idle", (0, 0, 1), None),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                agy_pid = 4248
+                record = {
+                    "pid": agy_pid,
+                    "kittyWindowId": 4,
+                    "kittySocketPath": "unix:/tmp/kitty-10",
+                    "kittyPid": 10,
+                    "state": initial_state,
+                    "startTime": 12345,
+                }
+                if initial_state == "waiting":
+                    record["waitingSince"] = "2026-12-10T12:00:00Z"
+                    record["agyWaitReason"] = "completion"
+                (tmp_dir / f"{agy_pid}.json").write_text(json.dumps(record), encoding="utf-8")
+
+                counts, saved = self._sync_with_payload(
+                    tmp_dir,
+                    agy_pid,
+                    {"agent_state": "idle", "task_count": 1, "cwd": "/tmp"},
+                    focused=False,
+                )
+                self.assertEqual(counts, expected_counts)
+                self.assertEqual(saved["state"], initial_state)
+                self.assertEqual(saved.get("agyWaitReason"), expected_reason)
+
+    def test_cancelled_transitions_to_idle_when_unfocused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            agy_pid = 4249
+            (tmp_dir / f"{agy_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": agy_pid,
+                        "kittyWindowId": 4,
+                        "kittySocketPath": "unix:/tmp/kitty-10",
+                        "kittyPid": 10,
+                        "state": "working",
+                        "startTime": 12345,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            counts, saved = self._sync_with_payload(
+                tmp_dir,
+                agy_pid,
+                {"agent_state": "cancelled", "cwd": "/tmp"},
+                focused=False,
+            )
+            self.assertEqual(counts, (0, 0, 1))
+            self.assertEqual(saved["state"], "idle")
+            self.assertNotIn("waitingSince", saved)
+            self.assertNotIn("agyWaitReason", saved)
+
+    def test_conversation_id_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            agy_pid = 4250
+            full_conv_id = "12345678-abcd-ef01-2345-6789abcdef01"
+
+            _, saved = self._sync_with_payload(
+                tmp_dir,
+                agy_pid,
+                {"agent_state": "idle", "conversation_id": full_conv_id, "cwd": "/tmp"},
+                focused=True,
+            )
+            self.assertEqual(saved["agyConversationId"], full_conv_id)
+            self.assertEqual(saved["sessionId"], "12345678")
+
+            # Preserved when omitted
+            _, saved = self._sync_with_payload(
+                tmp_dir,
+                agy_pid,
+                {"agent_state": "working", "cwd": "/tmp"},
+                focused=True,
+            )
+            self.assertEqual(saved["agyConversationId"], full_conv_id)
+            self.assertEqual(saved["sessionId"], "12345678")
+
+            # Cleared when explicitly empty
+            _, saved = self._sync_with_payload(
+                tmp_dir,
+                agy_pid,
+                {"agent_state": "idle", "conversation_id": "", "cwd": "/tmp"},
+                focused=True,
+            )
+            self.assertNotIn("agyConversationId", saved)
+            self.assertEqual(saved["sessionId"], f"agy-{agy_pid}")
+
 
 class TestHookStopAndZombie(unittest.TestCase):
     def test_stop_hook_focus_states(self) -> None:
@@ -428,6 +618,131 @@ class TestHookStopAndZombie(unittest.TestCase):
                 saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
                 self.assertEqual(saved["state"], expected_state)
                 self.assertEqual(saved.get("agyWaitReason"), expected_reason)
+
+    def _run_hook(
+        self,
+        tmp_dir: Path,
+        agy_pid: int,
+        payload: dict[str, object],
+        focused: bool | None = False,
+    ) -> tuple[str, dict[str, object]]:
+        env = {
+            "KITTY_WINDOW_ID": "4",
+            "KITTY_LISTEN_ON": "unix:/tmp/kitty-10",
+            "KITTY_PID": "10",
+        }
+        stdin_payload = json.dumps(payload)
+        buf = io.StringIO()
+        with (
+            patch.dict(os.environ, env, clear=False),
+            patch.object(hook_mod, "SESSIONS_DIR", tmp_dir),
+            patch.object(hook_mod, "find_agy_process", return_value=(agy_pid, 777)),
+            patch.object(hook_mod, "query_kitty_focused", return_value=focused),
+            patch.object(hook_mod, "read_proc_info", return_value=("agy", "S", 1, 777)),
+            patch.object(hook_mod.sys, "stdin", io.StringIO(stdin_payload)),
+            contextlib.redirect_stdout(buf),
+        ):
+            hook_mod.main()
+        saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+        return buf.getvalue(), saved
+
+    def test_stop_hook_non_final_and_canceled_transitions(self) -> None:
+        cases = (
+            ({"hookEventName": "Stop", "fullyIdle": False, "cwd": "/tmp"}, "working"),
+            (
+                {
+                    "hookEventName": "Stop",
+                    "fullyIdle": True,
+                    "terminationReason": "TERMINAL_STEP_TYPE",
+                    "cwd": "/tmp",
+                },
+                "working",
+            ),
+            (
+                {
+                    "hookEventName": "Stop",
+                    "fullyIdle": True,
+                    "terminationReason": "USER_CANCELED",
+                    "cwd": "/tmp",
+                },
+                "idle",
+            ),
+        )
+        for payload, expected_state in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                agy_pid = 5152
+                (tmp_dir / f"{agy_pid}.json").write_text(
+                    json.dumps(
+                        {
+                            "pid": agy_pid,
+                            "kittyWindowId": 4,
+                            "kittySocketPath": "unix:/tmp/kitty-10",
+                            "kittyPid": 10,
+                            "state": "waiting",
+                            "waitingSince": "2026-12-10T12:00:00Z",
+                            "agyWaitReason": "completion",
+                            "startTime": 777,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out, saved = self._run_hook(tmp_dir, agy_pid, payload, focused=False)
+                self.assertEqual(out, "{}\n")
+                self.assertEqual(saved["state"], expected_state)
+                self.assertNotIn("waitingSince", saved)
+                self.assertNotIn("agyWaitReason", saved)
+
+    def test_foreign_conversation_hooks_do_not_mutate_root_state(self) -> None:
+        root_conv = "root-1111-2222-3333-444444444444"
+        sub_conv = "subagent-9999-8888-7777-666666666666"
+        for initial_record in (
+            {
+                "pid": 5153,
+                "sessionName": "✦ root",
+                "kittyWindowId": 4,
+                "kittySocketPath": "unix:/tmp/kitty-10",
+                "kittyPid": 10,
+                "state": "working",
+                "sessionId": root_conv[:8],
+                "agyConversationId": root_conv,
+                "startTime": 777,
+            },
+            {
+                "pid": 5153,
+                "sessionName": "✦ root",
+                "kittyWindowId": 4,
+                "kittySocketPath": "unix:/tmp/kitty-10",
+                "kittyPid": 10,
+                "state": "working",
+                "sessionId": root_conv[:8],
+                "startTime": 777,
+            },
+        ):
+            for event_name, expected_out in (
+                ("Stop", "{}\n"),
+                ("PreToolUse", '{"decision": "allow"}\n'),
+            ):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_dir = Path(tmp)
+                    state_path = tmp_dir / "5153.json"
+                    raw_initial = json.dumps(initial_record)
+                    state_path.write_text(raw_initial, encoding="utf-8")
+
+                    out, saved = self._run_hook(
+                        tmp_dir,
+                        5153,
+                        {
+                            "hookEventName": event_name,
+                            "conversationId": sub_conv,
+                            "fullyIdle": True,
+                            "cwd": "/tmp",
+                        },
+                        focused=False,
+                    )
+                    self.assertEqual(out, expected_out)
+                    self.assertEqual(saved, initial_record)
+                    self.assertEqual(state_path.read_text(encoding="utf-8"), raw_initial)
 
     def test_find_existing_bridge_ignores_zombies(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

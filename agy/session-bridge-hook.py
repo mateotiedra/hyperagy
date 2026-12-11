@@ -5,7 +5,10 @@ Antigravity CLI hook handler for omp session-bridge.
 Updates ~/.omp/agent/session-bridge/<agy_pid>.json on:
 - PreToolUse (ask_question): mark state="waiting" (user must answer)
 - PostToolUse (ask_question): mark state="working"
-- Stop: mark state="waiting" if Kitty window is unfocused, else "idle"
+- Stop: keep state="working" when fullyIdle is false or terminationReason is
+  TERMINAL_STEP_TYPE, mark state="idle" on USER_CANCELED, otherwise mark
+  state="waiting" if Kitty window is unfocused, else "idle".
+Hooks from foreign/subagent conversations are ignored without mutating root state.
 """
 
 from __future__ import annotations
@@ -165,6 +168,20 @@ def emit_ok(event: str) -> None:
         sys.stdout.write("{}\n")
 
 
+def is_foreign_conversation(prev: dict[str, Any], hook_conv_id: str) -> bool:
+    """Return True when a hook's conversationId belongs to a different (e.g. subagent) conversation."""
+    conv_id = hook_conv_id.strip()
+    if not conv_id:
+        return False
+    root_conv_id = str(prev.get("agyConversationId") or "").strip()
+    if root_conv_id:
+        return conv_id != root_conv_id
+    prev_session_id = str(prev.get("sessionId") or "").strip()
+    if prev_session_id and not prev_session_id.startswith("agy-"):
+        return not conv_id.startswith(prev_session_id)
+    return False
+
+
 def main() -> None:
     try:
         raw = sys.stdin.read()
@@ -212,6 +229,10 @@ def main() -> None:
                 prev = {}
 
             now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            conv_id = str(payload.get("conversationId") or "").strip()
+            if is_foreign_conversation(prev, conv_id):
+                emit_ok(event)
+                return
 
             new_state = prev.get("state", "idle")
             waiting_since = prev.get("waitingSince")
@@ -226,21 +247,32 @@ def main() -> None:
                 waiting_since = None
                 wait_reason = None
             elif event == "Stop":
-                focused = query_kitty_focused(sock, win_id)
-                if focused is False:
-                    new_state = "waiting"
-                    if prev.get("state") != "waiting" or not waiting_since:
-                        waiting_since = now_iso
-                    wait_reason = "completion"
-                else:
+                fully_idle = payload.get("fullyIdle")
+                term_reason = str(payload.get("terminationReason") or "").strip()
+                if fully_idle is False or term_reason == "TERMINAL_STEP_TYPE":
+                    new_state = "working"
+                    waiting_since = None
+                    wait_reason = None
+                elif term_reason == "USER_CANCELED":
                     new_state = "idle"
                     waiting_since = None
                     wait_reason = None
+                else:
+                    focused = query_kitty_focused(sock, win_id)
+                    if focused is False:
+                        new_state = "waiting"
+                        if prev.get("state") != "waiting" or not waiting_since:
+                            waiting_since = now_iso
+                        wait_reason = "completion"
+                    else:
+                        new_state = "idle"
+                        waiting_since = None
+                        wait_reason = None
 
             cwd = payload.get("cwd") or prev.get("cwd") or os.getcwd()
             home = str(Path.home())
             default_name = "✦ ~" if cwd == home else f"✦ {os.path.basename(cwd) or cwd}"
-            conv_id = payload.get("conversationId") or ""
+            root_conv_id = str(prev.get("agyConversationId") or "").strip() or conv_id
 
             record: dict[str, Any] = {
                 "pid": agy_pid,
@@ -251,8 +283,10 @@ def main() -> None:
                 "state": new_state,
                 "cwd": cwd,
                 "updatedAt": now_iso,
-                "sessionId": conv_id[:8] if conv_id else prev.get("sessionId") or f"agy-{agy_pid}",
+                "sessionId": root_conv_id[:8] if root_conv_id else prev.get("sessionId") or f"agy-{agy_pid}",
             }
+            if root_conv_id:
+                record["agyConversationId"] = root_conv_id
             if agy_start is not None:
                 record["startTime"] = agy_start
             if new_state == "waiting" and waiting_since:
