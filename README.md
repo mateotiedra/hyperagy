@@ -44,7 +44,7 @@
 
 | Shortcut | Action in `agy` | Outside `agy` / In Overlay |
 | :--- | :--- | :--- |
-| **`Alt + M`** | Open `/model` picker *(stashes & restores draft)* | Normal `Alt+M` |
+| **`Ctrl + M`** | Open `/model` picker *(stashes & restores draft)* | Normal `Ctrl+M` |
 | **`Ctrl + Shift + P`** | Toggle `[plan]` mode *(remembers previous mode)* | Normal `Ctrl+Shift+P` |
 | **`Ctrl + P`** | Cycle models (`Neon → Carbon → Hydrogen → Orchestrator`) *(stashes & restores draft)* | Normal `Ctrl+P` |
 | **`Shift + Tab`** | Cycle thinking level (`/effort <next>`) *(stashes & restores draft)* | Normal `Shift+Tab` |
@@ -116,7 +116,7 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 
 | Mode | Behavior | Example |
 | :--- | :--- | :--- |
-| `stash-cmd` | Stash draft → clear prompt → run payload + `Enter` → restore draft | `map alt+m kitten app_shortcut.py agy alt+m stash-cmd /model` |
+| `stash-cmd` | Stash draft → clear prompt → run payload + `Enter` → restore draft | `map ctrl+m kitten app_shortcut.py agy ctrl+m stash-cmd /model` |
 | `cmd` | Inject payload + `Enter` directly | `map alt+u kitten app_shortcut.py agy alt+u cmd /usage` |
 | `agy-mode` | Step `Shift+Tab` to target mode (or toggle back if already active) | `map ctrl+shift+p kitten app_shortcut.py agy ctrl+shift+p agy-mode plan` |
 | `agy-cycle-model` | Open Kitty model picker overlay and apply selected model (`\|`-separated) via `/model` (with draft stash) | `map ctrl+p kitten app_shortcut.py agy ctrl+p agy-cycle-model Gemini 4 Neon\|Gemini 4 Carbon\|Gemini 4 Hydrogen\|Orchestrator` |

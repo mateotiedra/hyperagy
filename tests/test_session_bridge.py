@@ -246,9 +246,44 @@ class TestStatuslineSessionBridge(unittest.TestCase):
         }
 
     def test_unknown_kitty_focus_does_not_mark_waiting(self) -> None:
+        for focused in (None, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                agy_pid = 4242
+                (tmp_dir / f"{agy_pid}.json").write_text(
+                    json.dumps(
+                        {
+                            "pid": agy_pid,
+                            "kittyWindowId": 4,
+                            "kittySocketPath": "unix:/tmp/kitty-10",
+                            "kittyPid": 10,
+                            "state": "working",
+                            "startTime": 12345,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                with (
+                    patch.dict(os.environ, self._env(), clear=False),
+                    patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
+                    patch.object(statusline_mod, "find_agy_process", return_value=(agy_pid, 12345)),
+                    patch.object(statusline_mod, "query_kitty_focused", return_value=focused),
+                    patch.object(statusline_mod, "is_pid_alive", return_value=True),
+                    patch.object(statusline_mod, "read_proc_info", return_value=("agy", "S", 1, 12345)),
+                ):
+                    counts = statusline_mod.sync_session_bridge({"agent_state": "idle", "cwd": "/tmp"})
+
+                self.assertEqual(counts, (0, 0, 1))
+                saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["state"], "idle")
+                self.assertNotIn("waitingSince", saved)
+                self.assertNotIn("agyWaitReason", saved)
+
+    def test_statusline_preserves_hook_completion_waiting_until_focused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            agy_pid = 4242
+            agy_pid = 4251
             (tmp_dir / f"{agy_pid}.json").write_text(
                 json.dumps(
                     {
@@ -256,26 +291,34 @@ class TestStatuslineSessionBridge(unittest.TestCase):
                         "kittyWindowId": 4,
                         "kittySocketPath": "unix:/tmp/kitty-10",
                         "kittyPid": 10,
-                        "state": "working",
+                        "state": "waiting",
+                        "waitingSince": "2026-12-10T12:00:00Z",
+                        "agyWaitReason": "completion",
                         "startTime": 12345,
                     }
                 ),
                 encoding="utf-8",
             )
 
-            with (
-                patch.dict(os.environ, self._env(), clear=False),
-                patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
-                patch.object(statusline_mod, "find_agy_process", return_value=(agy_pid, 12345)),
-                patch.object(statusline_mod, "query_kitty_focused", return_value=None),
-                patch.object(statusline_mod, "is_pid_alive", return_value=True),
-                patch.object(statusline_mod, "read_proc_info", return_value=("agy", "S", 1, 12345)),
-            ):
-                counts = statusline_mod.sync_session_bridge({"agent_state": "idle", "cwd": "/tmp"})
+            counts, saved = self._sync_with_payload(
+                tmp_dir,
+                agy_pid,
+                {"agent_state": "idle", "cwd": "/tmp"},
+                focused=False,
+            )
+            self.assertEqual(counts, (1, 0, 1))
+            self.assertEqual(saved["state"], "waiting")
+            self.assertEqual(saved["agyWaitReason"], "completion")
 
+            counts, saved = self._sync_with_payload(
+                tmp_dir,
+                agy_pid,
+                {"agent_state": "idle", "cwd": "/tmp"},
+                focused=True,
+            )
             self.assertEqual(counts, (0, 0, 1))
-            saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["state"], "idle")
+            self.assertNotIn("waitingSince", saved)
             self.assertNotIn("agyWaitReason", saved)
 
     def test_cancelled_ask_question_clears_when_focused_and_downgrades_when_unfocused(self) -> None:
@@ -454,9 +497,10 @@ class TestStatuslineSessionBridge(unittest.TestCase):
                 },
                 focused=False,
             )
-            self.assertEqual(counts, (1, 0, 1))
-            self.assertEqual(saved["state"], "waiting")
-            self.assertEqual(saved["agyWaitReason"], "completion")
+            self.assertEqual(counts, (0, 0, 1))
+            self.assertEqual(saved["state"], "idle")
+            self.assertNotIn("waitingSince", saved)
+            self.assertNotIn("agyWaitReason", saved)
 
     def test_tool_confirmation_sets_waiting_even_with_background_work(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

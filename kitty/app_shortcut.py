@@ -25,7 +25,7 @@ Arguments:
     payload       Text, mode name, `|`-separated model list, or key chords.
 
 Examples:
-    map alt+m        kitten app_shortcut.py agy alt+m        stash-cmd /model
+    map ctrl+m       kitten app_shortcut.py agy ctrl+m       stash-cmd /model
     map ctrl+shift+p kitten app_shortcut.py agy ctrl+shift+p agy-mode plan
     map ctrl+p       kitten app_shortcut.py agy ctrl+p       agy-cycle-model Gemini 4 Neon|Gemini 4 Carbon|Gemini 4 Hydrogen|Orchestrator
     map shift+tab    kitten app_shortcut.py agy shift+tab    agy-cycle-effort

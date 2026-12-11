@@ -318,15 +318,11 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
                             waiting_since = None
                             wait_reason = None
                         else:
-                            focused = query_kitty_focused(sock, win_id)
-                            if focused is False:
-                                new_state = "waiting"
-                                waiting_since = now_iso
-                                wait_reason = "completion"
-                            else:
-                                new_state = "idle"
-                                waiting_since = None
-                                wait_reason = None
+                            # Only the Stop hook marks completion waiting; statusline idle ticks
+                            # can fire transiently mid-turn before the agent actually stops.
+                            new_state = "idle"
+                            waiting_since = None
+                            wait_reason = None
                     elif prev_state == "waiting":
                         if prev_wait_reason == "input":
                             # Confirmation resolved and returned to idle
