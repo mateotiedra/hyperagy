@@ -18,6 +18,8 @@ Arguments:
                                           via `/model` picker search (stashing & restoring draft)
                     - `agy-stash`:        toggle-stash the current agy prompt draft (stash & clear,
                                           unstash on next press, or swap if both are non-empty)
+                    - `agy-worktree`:     open the Kitty Git worktree picker overlay to switch or
+                                          launch agy in a sibling worktree on a new synced branch
                     - `text`:             inject payload text without Enter
                     - `key`:              send one or more key chords via send_key
     payload       Text, mode name, `|`-separated model list, or key chords.
@@ -28,6 +30,7 @@ Examples:
     map ctrl+p       kitten app_shortcut.py agy ctrl+p       agy-cycle-model Gemini 4 Neon|Gemini 4 Carbon|Gemini 4 Hydrogen|Orchestrator
     map shift+tab    kitten app_shortcut.py agy shift+tab    agy-cycle-effort
     map alt+x        kitten app_shortcut.py agy alt+x        agy-stash
+    map alt+w        kitten app_shortcut.py agy alt+w        agy-worktree
 """
 
 from __future__ import annotations
@@ -1027,6 +1030,103 @@ def _run_agy_stash(
     _boss_store(boss, "_app_shortcut_clear_timers")[window_id] = timer_id
 
 
+def _read_proc_env_var(pid: int, key: str) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except Exception:
+        return ""
+    prefix = f"{key}=".encode("utf-8")
+    for entry in raw.split(b"\x00"):
+        if entry.startswith(prefix):
+            return entry[len(prefix) :].decode("utf-8", errors="surrogateescape")
+    return ""
+
+
+def _foreground_app_context(window: Any, apps: set[str]) -> tuple[str, str]:
+    """Return `(cwd, PATH)` for the foreground matching process in `window`."""
+    cwd = ""
+    path_env = ""
+    for proc in window.child.foreground_processes:
+        cmdline = proc.get("cmdline") or []
+        if not (cmdline and os.path.basename(cmdline[0]) in apps):
+            continue
+        pid = proc.get("pid")
+        proc_cwd = proc.get("cwd")
+        if isinstance(proc_cwd, str) and proc_cwd:
+            cwd = proc_cwd
+        elif isinstance(pid, int) and pid > 0:
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except Exception:
+                pass
+        if isinstance(pid, int) and pid > 0:
+            path_env = _read_proc_env_var(pid, "PATH")
+        break
+
+    if not cwd:
+        cwd = getattr(window, "cwd_of_child", None) or ""
+    if not path_env:
+        path_env = os.environ.get("PATH", "")
+    return cwd, path_env
+
+
+def _build_worktree_launch_args(
+    cwd: str, path_env: str, agy_bin: str, source_window_id: int
+) -> list[str]:
+    return [
+        "--type=tab",
+        f"--source-window=id:{source_window_id}",
+        f"--cwd={cwd}",
+        f"--env=PATH={path_env}",
+        "--",
+        agy_bin,
+    ]
+
+
+def _run_agy_worktree(
+    boss: Any, window: Any, apps: set[str], fallback_key: str
+) -> None:
+    overlays = _boss_store(boss, "_app_shortcut_worktree_overlays")
+    window_id = window.id
+    existing_overlay_id = overlays.get(window_id)
+    if existing_overlay_id is not None:
+        overlay_win = boss.window_id_map.get(existing_overlay_id)
+        if overlay_win is not None and not overlay_win.destroyed:
+            return
+        overlays.pop(window_id, None)
+
+    visible, _, _ = _parse_agy_prompt(window.as_text())
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    cwd, path_env = _foreground_app_context(window, apps)
+
+    def on_overlay_done(data: Any, target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_worktree_overlays").pop(target_wid, None)
+        if not isinstance(data, dict) or data.get("action") != "launch":
+            return
+        target_cwd = str(data.get("cwd") or "")
+        if not target_cwd:
+            return
+        launch_path = str(data.get("path_env") or path_env or os.environ.get("PATH", ""))
+        agy_bin = str(data.get("agy_bin") or "agy")
+        b.launch(*_build_worktree_launch_args(target_cwd, launch_path, agy_bin, target_wid))
+
+    def on_overlay_removed(target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_worktree_overlays").pop(target_wid, None)
+
+    overlay_win = boss.run_kitten_with_metadata(
+        "worktree_overlay.py",
+        args=[cwd, path_env],
+        window=window,
+        custom_callback=on_overlay_done,
+        action_on_removal=on_overlay_removed,
+    )
+    if overlay_win is not None:
+        overlays[window_id] = overlay_win.id
+
+
 @result_handler(no_ui=True)
 def handle_result(
     args: list[str], answer: str, target_window_id: int, boss: Any
@@ -1065,6 +1165,8 @@ def handle_result(
         _run_agy_cycle_model(boss, window, apps, fallback_key, models)
     elif mode == "agy-stash":
         _run_agy_stash(boss, window, apps, fallback_key)
+    elif mode == "agy-worktree":
+        _run_agy_worktree(boss, window, apps, fallback_key)
     elif mode == "text" and payload:
         window.write_to_child(" ".join(payload))
     elif mode == "key" and payload:

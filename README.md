@@ -35,6 +35,7 @@
 - **Instant `plan` mode toggle** — Press `Ctrl+Shift+P` to jump straight into `[plan]` mode without losing your draft; press `Ctrl+Shift+P` again to return to your previous mode.
 - **Dark-Sakura 2-line status bar** — Full-width dynamic context bar (color-coded by usage), mode badge, active model & thinking level (including Orchestrator Planner effort), git status (`+staged ?untracked`), active subagent count, and live cross-window session counters.
 - **Live session switcher** — Press `Ctrl+Space` from anywhere in Kitty to jump straight to any active `agy` (or `omp`) session, sorted by `waiting → working → idle`.
+- **Parallel Git worktree launcher** — Press `Alt+W` in `agy` to open a Kitty overlay listing sibling Git worktrees with live `agy`/`omp` occupancy indicators, synchronize `main` with `origin/main`, create a new branch, and launch `agy` in a new Kitty tab (or switch the current worktree in place).
 - **Zero interference outside `agy`** — Every shortcut checks the foreground process and passes the original key through untouched in `zsh`, `vim`, `tmux`, or when an `agy` overlay is already open.
 
 ---
@@ -49,6 +50,7 @@
 | **`Shift + Tab`** | Cycle thinking level (`/effort <next>`) *(stashes & restores draft)* | Normal `Shift+Tab` |
 | **`Ctrl + L`** | Run `/clear` *(stashes & restores draft)* | Normal `Ctrl+L` |
 | **`Alt + X`** | Stash / unstash / swap prompt draft | Normal `Alt+X` *(also when prompt & stash are empty)* |
+| **`Alt + W`** | Open Git worktree picker & launch `agy` on a synced branch | Normal `Alt+W` *(e.g., `omp`'s own `Alt+W` extension)* |
 | **`Ctrl + Space`** | Open Kitty overlay switcher for all live sessions | Same (global Kitty overlay) |
 
 ---
@@ -120,6 +122,7 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 | `agy-cycle-model` | Open Kitty model picker overlay and apply selected model (`\|`-separated) via `/model` (with draft stash) | `map ctrl+p kitten app_shortcut.py agy ctrl+p agy-cycle-model Gemini 4 Neon\|Gemini 4 Carbon\|Gemini 4 Hydrogen\|Orchestrator` |
 | `agy-cycle-effort` | Open Kitty effort slider overlay and apply selected level via `/effort` or Orchestrator `/model` (with draft stash) | `map shift+tab kitten app_shortcut.py agy shift+tab agy-cycle-effort` |
 | `agy-stash` | Toggle-stash current prompt draft (stash, unstash, or swap) | `map alt+x kitten app_shortcut.py agy alt+x agy-stash` |
+| `agy-worktree` | Open Git worktree picker overlay, sync `main`, create branch, and launch `agy` in a new Kitty tab | `map alt+w kitten app_shortcut.py agy alt+w agy-worktree` |
 | `text` | Inject text without pressing `Enter` | `map alt+g kitten app_shortcut.py agy alt+g text /goal` |
 | `key` | Send one or more key chords via Kitty's `send_key` | `map alt+k kitten app_shortcut.py agy alt+k key ctrl+l` |
 
@@ -157,6 +160,7 @@ hyperagy/
 │   ├── effort_overlay.py           # Single-line Kitty overlay effort slider
 │   ├── hyperagy.conf               # Kitty keybinding snippet (included from kitty.conf)
 │   ├── model_overlay.py            # Single-line Kitty overlay model picker
+│   ├── worktree_overlay.py         # Kitty overlay Git worktree picker & branch launcher
 │   └── session-bridge-switcher.py  # Ctrl+Space overlay to jump between live sessions
 ├── agy/
 │   ├── hooks.json                    # Lifecycle hook config (PreToolUse/PostToolUse/Stop)
@@ -167,7 +171,8 @@ hyperagy/
 │       └── session-bridge/           # Oh My Pi TypeScript extension (/sheesh, widget, Ctrl+Space)
 ├── tests/
 │   ├── test_app_shortcut.py          # Stdlib unittest suite for prompt, status & effort logic
-│   └── test_session_bridge.py        # Stdlib unittest suite for hook, hooks.json & switcher
+│   ├── test_session_bridge.py        # Stdlib unittest suite for hook, hooks.json & switcher
+│   └── test_worktree_overlay.py      # Stdlib unittest suite for worktree discovery, sync & overlay
 ├── install.sh                      # Idempotent symlink installer + live Kitty reload
 └── LICENSE                         # MIT
 ```

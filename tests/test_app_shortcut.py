@@ -660,5 +660,121 @@ class TestModelOverlayRendering(unittest.TestCase):
         self.assertEqual(statusline.ANSI_RE.sub("", styled), plain)
 
 
+class TestAgyWorktreeShortcut(unittest.TestCase):
+    def test_run_agy_worktree_launches_tab_and_respects_fallbacks(self) -> None:
+        class DummyChild:
+            def __init__(self, cwd: str) -> None:
+                self.foreground_processes = [
+                    {"pid": 123456, "cmdline": ["agy"], "cwd": cwd}
+                ]
+
+        class DummyWindow:
+            def __init__(self, screen: str, cwd: str) -> None:
+                self.id = 77
+                self.destroyed = False
+                self.screen = screen
+                self.cwd_of_child = cwd
+                self.child = DummyChild(cwd)
+                self.keys: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screen
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+        class DummyOverlay:
+            def __init__(self, oid: int = 905) -> None:
+                self.id = oid
+                self.destroyed = False
+
+        class DummyBoss:
+            def __init__(self, overlay: DummyOverlay) -> None:
+                self.window_id_map: dict[int, object] = {}
+                self.overlay_calls: list[tuple[str, list[str]]] = []
+                self.launch_calls: list[tuple[str, ...]] = []
+                self.callbacks: list[object] = []
+                self.overlay = overlay
+
+            def run_kitten_with_metadata(
+                self, kitten: str, args: list[str], custom_callback=None, **_kwargs
+            ):
+                self.overlay_calls.append((kitten, args))
+                self.callbacks.append(custom_callback)
+                self.window_id_map[self.overlay.id] = self.overlay
+                return self.overlay
+
+            def launch(self, *args: str) -> None:
+                self.launch_calls.append(args)
+
+        prompt_screen = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[default]  ─7%──────────────────────|──────────────────────1M─  Gemini 4 Neon (medium)\n"
+        )
+        overlay_screen = "Select a model:\n  > Gemini 4 Neon\nEsc to cancel\n"
+
+        # 1. When prompt is not visible (e.g., overlay open), forwards fallback key
+        boss = DummyBoss(DummyOverlay())
+        hidden_win = DummyWindow(overlay_screen, "/repo/main")
+        app_shortcut._run_agy_worktree(boss, hidden_win, {"agy"}, "alt+w")
+        self.assertEqual(hidden_win.keys, ["alt+w"])
+        self.assertEqual(boss.overlay_calls, [])
+
+        # 2. When prompt is visible, opens worktree_overlay.py with cwd & PATH
+        win = DummyWindow(prompt_screen, "/repo/main")
+        with patch.object(app_shortcut, "_read_proc_env_var", return_value="/agy/bin:/usr/bin"):
+            app_shortcut._run_agy_worktree(boss, win, {"agy"}, "alt+w")
+        self.assertEqual(
+            boss.overlay_calls,
+            [("worktree_overlay.py", ["/repo/main", "/agy/bin:/usr/bin"])],
+        )
+
+        # Duplicate press while overlay is open does not spawn a second overlay
+        app_shortcut._run_agy_worktree(boss, win, {"agy"}, "alt+w")
+        self.assertEqual(len(boss.overlay_calls), 1)
+
+        # Cancelling (None) or switching in place ("switched") does not call boss.launch
+        cb = boss.callbacks[-1]
+        cb(None, win.id, boss)
+        self.assertEqual(boss.launch_calls, [])
+
+        with patch.object(app_shortcut, "_read_proc_env_var", return_value="/agy/bin:/usr/bin"):
+            app_shortcut._run_agy_worktree(boss, win, {"agy"}, "alt+w")
+        cb2 = boss.callbacks[-1]
+        cb2({"action": "switched", "cwd": "/repo/main", "branch": "feat/a"}, win.id, boss)
+        self.assertEqual(boss.launch_calls, [])
+
+        # Launching sibling worktree calls boss.launch with literal args
+        with patch.object(app_shortcut, "_read_proc_env_var", return_value="/agy/bin:/usr/bin"):
+            app_shortcut._run_agy_worktree(boss, win, {"agy"}, "alt+w")
+        cb3 = boss.callbacks[-1]
+        cb3(
+            {
+                "action": "launch",
+                "cwd": "/repo/wt-1",
+                "branch": "feat/b",
+                "path_env": "/agy/bin:/usr/bin",
+                "agy_bin": "/agy/bin/agy",
+            },
+            win.id,
+            boss,
+        )
+        self.assertEqual(
+            boss.launch_calls,
+            [
+                (
+                    "--type=tab",
+                    f"--source-window=id:{win.id}",
+                    "--cwd=/repo/wt-1",
+                    "--env=PATH=/agy/bin:/usr/bin",
+                    "--",
+                    "/agy/bin/agy",
+                )
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
