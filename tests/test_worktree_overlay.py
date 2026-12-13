@@ -217,6 +217,21 @@ class TestWorktreeDiscoveryHelpers(unittest.TestCase):
             ):
                 self.assertEqual(wo.read_live_session_cwds(tmp_dir), ["/repo/one"])
 
+    def test_loads_under_kitty_exec_without_sys_modules_entry(self) -> None:
+        src_path = Path(__file__).resolve().parent.parent / "kitty/worktree_overlay.py"
+        code = compile(src_path.read_text(encoding="utf-8"), str(src_path), "exec")
+        g: dict[str, object] = {"__name__": "kitten"}
+        saved = sys.modules.pop("kitten", None)
+        try:
+            exec(code, g)
+        finally:
+            if saved is not None:
+                sys.modules["kitten"] = saved
+        self.assertTrue(callable(g.get("main")))
+        self.assertTrue(callable(g.get("handle_result")))
+        wt = g["Worktree"](path="/a", branch="refs/heads/main")
+        self.assertEqual((wt.path, wt.branch), ("/a", "refs/heads/main"))
+
 
 class TestMainSynchronization(unittest.TestCase):
     def test_classifies_histories(self) -> None:

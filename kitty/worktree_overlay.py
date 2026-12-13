@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -10,7 +9,7 @@ import re
 import shutil
 import subprocess
 import threading
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 import unicodedata
 
 from kittens.tui.handler import result_handler
@@ -35,8 +34,7 @@ class WorktreeError(Exception):
     """User-facing error raised by worktree discovery, sync, or switching."""
 
 
-@dataclass(frozen=True)
-class Worktree:
+class Worktree(NamedTuple):
     path: str
     branch: str | None = None
 
