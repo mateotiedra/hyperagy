@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 from typing import Any, Iterator
 
 try:
@@ -255,11 +256,108 @@ def reap_stale_sessions(sessions_dir: Path | None = None) -> int:
     return removed
 
 
+def nudge_agy_statusline(pid: int) -> bool:
+    """Send SIGWINCH to a live agy process so it re-runs its statusLine script."""
+    if pid <= 1:
+        return False
+    info = read_proc_info(pid)
+    if info is None or info[0] != "agy" or info[1] in ("Z", "X"):
+        return False
+    try:
+        os.kill(pid, signal.SIGWINCH)
+        return True
+    except Exception:
+        return False
+
+
+def summarize_bridge_state(
+    kitty_pid: int,
+    window_id: int,
+    sessions_dir: Path | None = None,
+) -> tuple[tuple[int, int, int], list[tuple[int, str]]]:
+    """Return ((waiting, working, total), [(pid, state), ...]) for agy in the target Kitty window."""
+    base_dir = sessions_dir or SESSIONS_DIR
+    if not base_dir.exists():
+        return (0, 0, 0), []
+
+    waiting = 0
+    working = 0
+    total = 0
+    window_agy_sessions: list[tuple[int, str]] = []
+    for p in base_dir.glob("*.json"):
+        parsed = _parse_valid_session(p)
+        if parsed is None:
+            continue
+        pid, data = parsed
+        state = data.get("state", "idle")
+        total += 1
+        if state == "waiting":
+            waiting += 1
+        elif state == "working":
+            working += 1
+
+        if data.get("kittyPid") == kitty_pid and data.get("kittyWindowId") == window_id:
+            info = read_proc_info(pid)
+            if info is not None and info[0] == "agy" and info[1] not in ("Z", "X"):
+                window_agy_sessions.append((pid, state))
+
+    return (waiting, working, total), window_agy_sessions
+
+
+def maybe_refresh_window_statusline(
+    boss: Any,
+    kitty_pid: int,
+    window_id: int,
+    *,
+    force: bool = False,
+    sessions_dir: Path | None = None,
+) -> int:
+    """Nudge idle agy sessions in the window when forced or when bridge counts change."""
+    counts, agy_sessions = summarize_bridge_state(kitty_pid, window_id, sessions_dir)
+    sig_map: dict[int, tuple[int, int, int]] | None = None
+    if boss is not None:
+        sig_map = getattr(boss, "_hyperagy_bridge_last_sig_by_win", None)
+        if not isinstance(sig_map, dict):
+            sig_map = {}
+            boss._hyperagy_bridge_last_sig_by_win = sig_map
+
+    if not agy_sessions:
+        if sig_map is not None:
+            sig_map.pop(window_id, None)
+        return 0
+
+    prev_sig = sig_map.get(window_id) if sig_map is not None else None
+    if sig_map is not None:
+        sig_map[window_id] = counts
+
+    should_nudge = force or (prev_sig is not None and counts != prev_sig)
+    if not should_nudge:
+        return 0
+
+    nudged = 0
+    for pid, state in agy_sessions:
+        if state == "idle" and nudge_agy_statusline(pid):
+            nudged += 1
+    return nudged
+
+
+def _refresh_active_window_if_focused(boss: Any, kitty_pid: int, *, force: bool = False) -> None:
+    active = getattr(boss, "active_window", None) if boss is not None else None
+    if (
+        active is not None
+        and not getattr(active, "destroyed", False)
+        and getattr(active, "is_focused", False) is True
+    ):
+        maybe_refresh_window_statusline(boss, kitty_pid, active.id, force=force)
+
+
 def on_focus_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
     try:
         if data.get("focused") is True:
-            acknowledge_window_completion(os.getpid(), window.id)
+            kitty_pid = os.getpid()
+            acknowledge_window_completion(kitty_pid, window.id)
             reap_stale_sessions()
+            maybe_refresh_window_statusline(boss, kitty_pid, window.id, force=True)
     except Exception:
         pass
 
@@ -268,11 +366,17 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
     try:
         kitty_pid = os.getpid()
         win_id = window.id
+        if boss is not None:
+            sig_map = getattr(boss, "_hyperagy_bridge_last_sig_by_win", None)
+            if isinstance(sig_map, dict):
+                sig_map.pop(win_id, None)
         cleanup_closed_window(kitty_pid, win_id)
+        _refresh_active_window_if_focused(boss, kitty_pid, force=False)
         if add_timer is not None:
             def _recheck(_timer_id: int | None = None) -> None:
                 try:
                     cleanup_closed_window(kitty_pid, win_id)
+                    _refresh_active_window_if_focused(boss, kitty_pid, force=False)
                 except Exception:
                     pass
 
@@ -296,7 +400,9 @@ def on_load(boss: Any, data: dict[str, Any]) -> None:
                     and not getattr(active, "destroyed", False)
                     and getattr(active, "is_focused", False) is True
                 ):
-                    acknowledge_window_completion(os.getpid(), active.id)
+                    kitty_pid = os.getpid()
+                    acked = acknowledge_window_completion(kitty_pid, active.id)
+                    maybe_refresh_window_statusline(boss, kitty_pid, active.id, force=(acked > 0))
             except Exception:
                 pass
 

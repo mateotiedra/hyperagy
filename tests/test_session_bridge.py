@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -965,6 +966,191 @@ class TestKittySessionBridgeWatcher(unittest.TestCase):
             watcher_mod.on_load(boss, {})
         self.assertEqual(len(calls), 1)
         self.assertTrue(calls[0][2])
+
+    def test_nudge_agy_statusline_filters_non_agy_zombies_and_errors(self) -> None:
+        with patch.object(watcher_mod.os, "kill") as kill_mock:
+            with patch.object(watcher_mod, "read_proc_info", return_value=("agy", "S", 1, 100)):
+                self.assertFalse(watcher_mod.nudge_agy_statusline(0))
+                self.assertFalse(watcher_mod.nudge_agy_statusline(1))
+                self.assertTrue(watcher_mod.nudge_agy_statusline(6100))
+                kill_mock.assert_called_once_with(6100, signal.SIGWINCH)
+
+            kill_mock.reset_mock()
+            for info in (
+                None,
+                ("agy", "Z", 1, 100),
+                ("agy", "X", 1, 100),
+                ("omp", "S", 1, 100),
+                ("bun", "S", 1, 100),
+                ("proc", "S", 1, 100),
+            ):
+                with patch.object(watcher_mod, "read_proc_info", return_value=info):
+                    self.assertFalse(watcher_mod.nudge_agy_statusline(6101))
+            kill_mock.assert_not_called()
+
+            with (
+                patch.object(watcher_mod, "read_proc_info", return_value=("agy", "S", 1, 100)),
+                patch.object(watcher_mod.os, "kill", side_effect=ProcessLookupError()),
+            ):
+                self.assertFalse(watcher_mod.nudge_agy_statusline(6102))
+
+    def test_on_focus_change_nudges_only_idle_agy_after_acknowledging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            kpid = os.getpid()
+            comp_pid, ask_pid, input_pid, working_pid, omp_pid = 6201, 6202, 6203, 6204, 6205
+            records = (
+                (comp_pid, "waiting", "completion"),
+                (ask_pid, "waiting", "ask_question"),
+                (input_pid, "waiting", "input"),
+                (working_pid, "working", None),
+                (omp_pid, "waiting", None),
+            )
+            for pid, state, reason in records:
+                rec = {
+                    "pid": pid,
+                    "kittyWindowId": 12,
+                    "kittySocketPath": f"unix:/tmp/kitty-{kpid}",
+                    "kittyPid": kpid,
+                    "state": state,
+                    "startTime": 100,
+                }
+                if reason:
+                    rec["agyWaitReason"] = reason
+                (tmp_dir / f"{pid}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+            def fake_proc_info(pid: int):
+                return ("omp" if pid == omp_pid else "agy", "S", 1, 100)
+
+            win = type("Win", (), {"id": 12})()
+            boss = type("Boss", (), {})()
+            with (
+                patch.object(watcher_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(watcher_mod, "is_pid_alive", return_value=True),
+                patch.object(watcher_mod, "read_proc_info", side_effect=fake_proc_info),
+                patch.object(watcher_mod.os, "kill") as kill_mock,
+            ):
+                watcher_mod.on_focus_change(boss, win, {"focused": True})
+
+            kill_mock.assert_called_once_with(comp_pid, signal.SIGWINCH)
+
+    def test_periodic_sweep_nudges_idle_agy_on_count_change_or_ack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            kpid = os.getpid()
+            idle_pid, other_pid = 6301, 6302
+
+            def write_rec(pid: int, win_id: int, state: str, reason: str | None = None) -> None:
+                rec = {
+                    "pid": pid,
+                    "kittyWindowId": win_id,
+                    "kittySocketPath": f"unix:/tmp/kitty-{kpid}",
+                    "kittyPid": kpid,
+                    "state": state,
+                    "startTime": 100,
+                }
+                if reason:
+                    rec["agyWaitReason"] = reason
+                (tmp_dir / f"{pid}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+            write_rec(idle_pid, 15, "idle")
+            write_rec(other_pid, 16, "waiting", "completion")
+
+            active_win = type("Win", (), {"id": 15, "destroyed": False, "is_focused": True})()
+            boss = type("Boss", (), {"active_window": active_win})()
+            callbacks: list = []
+
+            with patch.object(watcher_mod, "add_timer", side_effect=lambda cb, d, r: callbacks.append(cb) or 1):
+                watcher_mod.on_load(boss, {})
+            sweep = callbacks[0]
+
+            with (
+                patch.object(watcher_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(watcher_mod, "is_pid_alive", return_value=True),
+                patch.object(watcher_mod, "read_proc_info", return_value=("agy", "S", 1, 100)),
+                patch.object(watcher_mod.os, "kill") as kill_mock,
+            ):
+                # 1. Initial sweep records signature without nudging
+                sweep()
+                kill_mock.assert_not_called()
+
+                # 2. Unchanged counts on subsequent sweep do not nudge
+                sweep()
+                kill_mock.assert_not_called()
+
+                # 3. Other session changes state -> nudges focused idle agy once
+                write_rec(other_pid, 16, "idle")
+                sweep()
+                kill_mock.assert_called_once_with(idle_pid, signal.SIGWINCH)
+
+                # 4. Subsequent unchanged sweep does not nudge again
+                kill_mock.reset_mock()
+                sweep()
+                kill_mock.assert_not_called()
+
+                # 5. Removing another session changes total -> nudges once
+                (tmp_dir / f"{other_pid}.json").unlink()
+                sweep()
+                kill_mock.assert_called_once_with(idle_pid, signal.SIGWINCH)
+
+                # 6. Working agy session is not nudged on count changes
+                kill_mock.reset_mock()
+                write_rec(idle_pid, 15, "working")
+                write_rec(other_pid, 16, "waiting", "completion")
+                sweep()
+                kill_mock.assert_not_called()
+
+            # 7. When acked > 0 during sweep, nudges immediately even on first sweep
+            boss2 = type("Boss", (), {"active_window": active_win})()
+            callbacks2: list = []
+            with patch.object(watcher_mod, "add_timer", side_effect=lambda cb, d, r: callbacks2.append(cb) or 1):
+                watcher_mod.on_load(boss2, {})
+            sweep2 = callbacks2[0]
+            write_rec(idle_pid, 15, "waiting", "completion")
+            (tmp_dir / f"{other_pid}.json").unlink(missing_ok=True)
+            with (
+                patch.object(watcher_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(watcher_mod, "is_pid_alive", return_value=True),
+                patch.object(watcher_mod, "read_proc_info", return_value=("agy", "S", 1, 100)),
+                patch.object(watcher_mod.os, "kill") as kill_mock,
+            ):
+                sweep2()
+                kill_mock.assert_called_once_with(idle_pid, signal.SIGWINCH)
+
+    def test_switcher_acknowledge_agy_completion_nudges_live_agy_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            comp_pid, idle_pid, omp_pid = 6401, 6402, 6403
+            (tmp_dir / f"{comp_pid}.json").write_text(
+                json.dumps({"pid": comp_pid, "state": "waiting", "agyWaitReason": "completion"}),
+                encoding="utf-8",
+            )
+            (tmp_dir / f"{idle_pid}.json").write_text(
+                json.dumps({"pid": idle_pid, "state": "idle"}),
+                encoding="utf-8",
+            )
+            (tmp_dir / f"{omp_pid}.json").write_text(
+                json.dumps({"pid": omp_pid, "state": "waiting", "agyWaitReason": "completion"}),
+                encoding="utf-8",
+            )
+
+            with (
+                patch.object(switcher_mod, "read_proc_info", return_value=("agy", "S", 1, 100)),
+                patch.object(switcher_mod.os, "kill") as kill_mock,
+            ):
+                self.assertTrue(switcher_mod.acknowledge_agy_completion({"pid": comp_pid}, tmp_dir))
+                kill_mock.assert_called_once_with(comp_pid, signal.SIGWINCH)
+
+                kill_mock.reset_mock()
+                self.assertFalse(switcher_mod.acknowledge_agy_completion({"pid": idle_pid}, tmp_dir))
+                kill_mock.assert_not_called()
+
+            with (
+                patch.object(switcher_mod, "read_proc_info", return_value=("omp", "S", 1, 100)),
+                patch.object(switcher_mod.os, "kill") as kill_mock,
+            ):
+                self.assertTrue(switcher_mod.acknowledge_agy_completion({"pid": omp_pid}, tmp_dir))
+                kill_mock.assert_not_called()
 
 
 if __name__ == "__main__":

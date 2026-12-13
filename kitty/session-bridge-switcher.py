@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import termios
@@ -89,6 +90,20 @@ def _write_json_atomic(state_path: Path, record: dict[str, Any]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def nudge_agy_statusline(pid: int) -> bool:
+    """Send SIGWINCH to a live agy process so it re-runs its statusLine script."""
+    if pid <= 1:
+        return False
+    info = read_proc_info(pid)
+    if info is None or info[0] != "agy" or info[1] in ("Z", "X"):
+        return False
+    try:
+        os.kill(pid, signal.SIGWINCH)
+        return True
+    except Exception:
+        return False
+
+
 def acknowledge_agy_completion(target: dict[str, Any], sessions_dir: Path | None = None) -> bool:
     """Clear an agy completion wait on disk right after jumping to its Kitty pane."""
     pid = target.get("pid")
@@ -115,7 +130,8 @@ def acknowledge_agy_completion(target: dict[str, Any], sessions_dir: Path | None
             latest.pop("agyWaitReason", None)
             latest["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             _write_json_atomic(state_path, latest)
-            return True
+        nudge_agy_statusline(pid)
+        return True
     except Exception:
         return False
 
@@ -282,7 +298,13 @@ def main() -> None:
             check=False,
         )
         if proc.returncode == 0:
-            acknowledge_agy_completion(target)
+            acknowledged = acknowledge_agy_completion(target)
+            if (
+                not acknowledged
+                and target.get("state") == "idle"
+                and isinstance(target.get("pid"), int)
+            ):
+                nudge_agy_statusline(target["pid"])
     if target_kpid and target_kpid != active_kitty_pid and shutil.which("hyprctl"):
         subprocess.run(
             ["hyprctl", "dispatch", "focuswindow", f"pid:{target_kpid}"],
