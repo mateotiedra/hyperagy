@@ -367,13 +367,21 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         self.assertEqual(app_shortcut._compute_stash_toggle("", ""), ("", ""))
 
     def test_orchestrator_custom_statusline_with_effort(self) -> None:
-        for label, effort, expected_effort in (
-            ("Orchestrator (Neon)", "high", "high"),
-            ("Orchestrator (Neon)", "xhigh", "xhigh"),
-            ("Orchestrator (Neon/Hydrogen)", "high", "high"),
-            ("Orchestrator (Opus/Sonnet)", "medium", "medium"),
-            ("Orchestrator (Neon/Hydrogen)", "medium/medium", "medium"),
-            ("Orchestrator (Neon/Hydrogen)", "xhigh/medium", "xhigh"),
+        for label, effort, expected in (
+            ("Orchestrator (Neon)", "high", {"mode": "default", "model": "Orchestrator (Neon)", "effort": "high"}),
+            ("Orchestrator (Neon)", "xhigh", {"mode": "default", "model": "Orchestrator (Neon)", "effort": "xhigh"}),
+            ("Orchestrator (Neon/Hydrogen)", "high", {"mode": "default", "model": "Orchestrator (Neon/Hydrogen)", "effort": "high"}),
+            ("Orchestrator (Opus/Sonnet)", "medium", {"mode": "default", "model": "Orchestrator (Opus/Sonnet)", "effort": "medium"}),
+            (
+                "Orchestrator (Neon/Hydrogen)",
+                "medium/medium",
+                {"mode": "default", "model": "Orchestrator (Neon/Hydrogen)", "effort": "medium", "executor_effort": "medium"},
+            ),
+            (
+                "Orchestrator (Neon/Hydrogen)",
+                "xhigh/medium",
+                {"mode": "default", "model": "Orchestrator (Neon/Hydrogen)", "effort": "xhigh", "executor_effort": "medium"},
+            ),
         ):
             screen = (
                 "──────────────────────────────────────────────────────────────────────────────────────\n"
@@ -381,10 +389,7 @@ class TestAgyStatusAndEffort(unittest.TestCase):
                 "──────────────────────────────────────────────────────────────────────────────────────\n"
                 f"[default]  ─7%──────────────────────|──────────────────────1M─  {label} ({effort})\n"
             )
-            self.assertEqual(
-                app_shortcut._parse_agy_status(screen),
-                {"mode": "default", "model": label, "effort": expected_effort},
-            )
+            self.assertEqual(app_shortcut._parse_agy_status(screen), expected)
 
     def test_orchestrator_effort_levels_and_settings_fallback(self) -> None:
         self.assertEqual(
@@ -416,6 +421,36 @@ class TestAgyStatusAndEffort(unittest.TestCase):
                 app_shortcut._read_orchestrator_effort("Orchestrator (Carbon)", sp),
                 "xhigh",
             )
+            self.assertEqual(
+                app_shortcut._read_orchestrator_effort("Orchestrator (Neon/Hydrogen)", sp, role="executor"),
+                "medium",
+            )
+
+    def test_orchestrator_role_model_and_effort_clamping(self) -> None:
+        self.assertEqual(
+            app_shortcut._orchestrator_role_model("Orchestrator (Neon/Carbon)", "planner"),
+            "Neon",
+        )
+        self.assertEqual(
+            app_shortcut._orchestrator_role_model("Orchestrator (Neon/Carbon)", "executor"),
+            "Carbon",
+        )
+        self.assertEqual(
+            app_shortcut._clamp_effort_for_model("Gemini 4 Neon", "xhigh"),
+            "xhigh",
+        )
+        self.assertEqual(
+            app_shortcut._clamp_effort_for_model("Gemini 4 Carbon", "xhigh"),
+            "high",
+        )
+        self.assertEqual(
+            app_shortcut._clamp_effort_for_model("Claude Opus 5.5", "xhigh"),
+            "high",
+        )
+        self.assertEqual(
+            app_shortcut._clamp_effort_for_model("Gemini 4 Carbon", "medium"),
+            "medium",
+        )
 
     def test_run_agy_cycle_model_uses_overlay(self) -> None:
         class DummyWindow:
@@ -539,6 +574,270 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             "▸ Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
         )
         self.assertIsNone(app_shortcut._parse_focused_planner_effort(unfocused))
+
+    def test_parse_focused_executor_effort(self) -> None:
+        single_line = (
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+        self.assertEqual(app_shortcut._parse_focused_executor_effort(single_line), "medium")
+
+        wrapped = (
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3\n"
+            "  Effort   ◂   ●━━━━━━━●━━━━━━━●━━━━━━━◉   ▸   [xhigh]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+        self.assertEqual(app_shortcut._parse_focused_executor_effort(wrapped), "xhigh")
+
+        unfocused = (
+            "▸ Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Planner  tab Next Field  enter Select  esc Go Back\n"
+        )
+        self.assertIsNone(app_shortcut._parse_focused_executor_effort(unfocused))
+
+    def test_apply_orchestrator_effort_steps_planner_and_executor(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 88
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[str] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, text: str) -> None:
+                self.written.append(text)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        prompt_with_draft = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "> keep this draft\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[default]  ─7%──────────────────────|──────────────────────1M─  Orchestrator (Neon/Hydrogen) (high/medium)\n"
+        )
+        prompt_empty = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+        )
+        picker_orch = (
+            "Switch Model\n"
+            "  Search:\n"
+            "> Orchestrator (current)\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        planner_effort_high = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        planner_effort_xhigh = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━●━━━━━━━◉   ▸   [xhigh]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        executor_model_focused = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━●━━━━━━━◉       xhigh\n"
+            "▸ Executor   ◂ [Gemini 4 Hydrogen] ▸ 1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        executor_effort_med = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━●━━━━━━━◉       xhigh\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+        executor_effort_high = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━●━━━━━━━◉       xhigh\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+        executor_effort_xhigh = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━●━━━━━━━◉       xhigh\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━●━━━━━━━◉   ▸   [xhigh]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+
+        timers: list[object] = []
+
+        def fake_add_timer(cb, *_args, **_kwargs):
+            timers.append(cb)
+            return len(timers)
+
+        fast_data_types = types.ModuleType("kitty.fast_data_types")
+        fast_data_types.add_timer = fake_add_timer
+        fast_data_types.remove_timer = lambda *_args, **_kwargs: None
+        kitty_pkg = types.ModuleType("kitty")
+        kitty_pkg.fast_data_types = fast_data_types
+
+        with (
+            patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+        ):
+            # Case 1: Full Planner + Executor stepping + Enter + draft restore
+            timers.clear()
+            boss = DummyBoss()
+            win = DummyWindow(
+                [
+                    prompt_with_draft,      # initial _read_agy_prompt
+                    prompt_empty,           # clearing -> cleared
+                    picker_orch,            # waiting_picker -> sends tab
+                    planner_effort_high,    # waiting_focus -> sends right
+                    planner_effort_xhigh,   # stepping (planner done) -> sends tab for executor
+                    executor_model_focused, # waiting_executor_focus (left planner) -> sends tab
+                    executor_effort_med,    # waiting_executor_focus -> sends right
+                    executor_effort_high,   # stepping_executor -> sends right
+                    executor_effort_xhigh,  # stepping_executor (done) -> sends enter
+                    prompt_empty,           # waiting_return -> pastes draft
+                ]
+            )
+            boss.window_id_map[win.id] = win
+            app_shortcut._apply_orchestrator_effort(boss, win, {"agy"}, "shift+tab", "xhigh", "xhigh")
+            cb = timers[-1]
+            for idx in range(1, len(win.screens)):
+                win.screen_idx = idx
+                cb(1)
+            self.assertEqual(win.written, [b"\x7f" * 20, "/model"])
+            self.assertEqual(
+                win.keys,
+                ["down", "down", "ctrl+e", "enter", "tab", "right", "tab", "tab", "right", "right", "enter"],
+            )
+            self.assertEqual(win.pasted, ["keep this draft"])
+
+            # Case 2: Planner already at target ('high'), Executor clamped to 'high' (starts at 'medium')
+            timers.clear()
+            boss2 = DummyBoss()
+            win2 = DummyWindow(
+                [
+                    prompt_empty,
+                    picker_orch,
+                    planner_effort_high,
+                    executor_model_focused,
+                    executor_effort_med,
+                    executor_effort_high,
+                    prompt_empty,
+                ]
+            )
+            boss2.window_id_map[win2.id] = win2
+            app_shortcut._apply_orchestrator_effort(boss2, win2, {"agy"}, "shift+tab", "high", "high")
+            cb2 = timers[-1]
+            for idx in range(1, len(win2.screens)):
+                win2.screen_idx = idx
+                cb2(2)
+            self.assertEqual(win2.keys, ["enter", "tab", "tab", "tab", "right", "enter"])
+
+            # Case 3: Fixed-effort Executor wraps back to Planner Effort -> commits with enter (never escape)
+            timers.clear()
+            boss3 = DummyBoss()
+            executor_no_effort = (
+                "Switch Model\n"
+                "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━●━━━━━━━◉       xhigh\n"
+                "▸ Executor   ◂ [Gemini 4 Flash]    ▸ 1 of 3\n"
+            )
+            win3 = DummyWindow(
+                [
+                    prompt_empty,
+                    picker_orch,
+                    planner_effort_high,
+                    planner_effort_xhigh,
+                    executor_no_effort,
+                    planner_effort_xhigh,
+                    prompt_empty,
+                ]
+            )
+            boss3.window_id_map[win3.id] = win3
+            app_shortcut._apply_orchestrator_effort(boss3, win3, {"agy"}, "shift+tab", "xhigh", "xhigh")
+            cb3 = timers[-1]
+            for idx in range(1, len(win3.screens)):
+                win3.screen_idx = idx
+                cb3(3)
+            self.assertNotIn("escape", win3.keys)
+            self.assertEqual(win3.keys[-1], "enter")
+
+    def test_run_agy_cycle_effort_orchestrator_applies_executor_and_clamps(self) -> None:
+        class DummyWindow:
+            def __init__(self, screen: str) -> None:
+                self.id = 91
+                self.destroyed = False
+                self.screen = screen
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screen
+
+        class DummyOverlay:
+            def __init__(self, oid: int = 998) -> None:
+                self.id = oid
+                self.destroyed = False
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+                self.callbacks: list[object] = []
+
+            def run_kitten_with_metadata(
+                self, kitten: str, args: list[str], custom_callback=None, **_kwargs
+            ):
+                self.callbacks.append(custom_callback)
+                return DummyOverlay()
+
+        def make_orch_screen(model_label: str, effort_label: str) -> str:
+            return (
+                "──────────────────────────────────────────────────────────────────────────────────────\n"
+                ">\n"
+                "──────────────────────────────────────────────────────────────────────────────────────\n"
+                f"[default]  ─7%──────────────────────|──────────────────────1M─  {model_label} ({effort_label})\n"
+            )
+
+        with patch.object(app_shortcut, "_matches_foreground_app", return_value=True):
+            # Planner already 'high', Executor is 'medium'; choosing 'high' must still run to sync Executor.
+            boss = DummyBoss()
+            win = DummyWindow(make_orch_screen("Orchestrator (Neon/Hydrogen)", "high/medium"))
+            boss.window_id_map[win.id] = win
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            cb = boss.callbacks[-1]
+            with patch.object(app_shortcut, "_apply_orchestrator_effort") as apply_mock:
+                cb({"effort": "high"}, win.id, boss)
+                apply_mock.assert_called_once_with(
+                    boss, win, {"agy"}, "shift+tab", "high", executor_target="high"
+                )
+
+            # Both already at 'high' -> second confirmation is a no-op (via cache).
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            cb2 = boss.callbacks[-1]
+            with patch.object(app_shortcut, "_apply_orchestrator_effort") as apply_mock:
+                cb2({"effort": "high"}, win.id, boss)
+                apply_mock.assert_not_called()
+
+            # Mixed tiers: Orchestrator (Neon/Carbon) choosing 'xhigh' clamps Executor to 'high'.
+            boss2 = DummyBoss()
+            win2 = DummyWindow(make_orch_screen("Orchestrator (Neon/Carbon)", "high/medium"))
+            boss2.window_id_map[win2.id] = win2
+            app_shortcut._run_agy_cycle_effort(boss2, win2, {"agy"}, "shift+tab")
+            cb3 = boss2.callbacks[-1]
+            with patch.object(app_shortcut, "_apply_orchestrator_effort") as apply_mock:
+                cb3({"effort": "xhigh"}, win2.id, boss2)
+                apply_mock.assert_called_once_with(
+                    boss2, win2, {"agy"}, "shift+tab", "xhigh", executor_target="high"
+                )
 
 
 class TestStatuslineOrchestratorEffort(unittest.TestCase):

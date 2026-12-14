@@ -69,8 +69,13 @@ _MODEL_CYCLE_TIMEOUT_S = 15.0
 
 _ORCH_STEP_WAIT_S = 0.35
 _ORCH_MAX_STEPS = 6
+_ORCH_MAX_EXEC_TABS = 4
 _PLANNER_FOCUSED_EFFORT_RE = re.compile(
     r"Planner\b(?:(?!\bExecutor\b).)*?\bEffort\b(?:(?!\bExecutor\b).)*?\[(none|minimal|low|medium|high|xhigh|max)\]",
+    re.I | re.S,
+)
+_EXECUTOR_FOCUSED_EFFORT_RE = re.compile(
+    r"Executor\b(?:(?!\bKeyboard:).)*?\bEffort\b(?:(?!\bKeyboard:).)*?\[(none|minimal|low|medium|high|xhigh|max)\]",
     re.I | re.S,
 )
 _EFFORT_PAREN_RE = re.compile(r"\((none|minimal|low|medium|high|xhigh|max)\)\s*$", re.I)
@@ -88,7 +93,7 @@ _CUSTOM_MODE_RE = re.compile(r"\[(default|accept-edits|auto|plan)\]")
 _BUILTIN_MODE_RE = re.compile(r"(?:^|\s)(accept-edits|auto|plan)\s*·")
 _EFFORT_LEVEL_PAT = r"(?:none|minimal|low|medium|high|xhigh|max)"
 _CUSTOM_MODEL_EFFORT_RE = re.compile(
-    rf"(?:^|\s{{2,}})((?:[A-Za-z0-9._()/-]| (?! ))+?)\s*\(({_EFFORT_LEVEL_PAT})(?:/{_EFFORT_LEVEL_PAT})?\)\s*$",
+    rf"(?:^|\s{{2,}})((?:[A-Za-z0-9._()/-]| (?! ))+?)\s*\(({_EFFORT_LEVEL_PAT})(?:/({_EFFORT_LEVEL_PAT}))?\)\s*$",
     re.I,
 )
 _BUILTIN_MODEL_EFFORT_RE = re.compile(
@@ -230,6 +235,8 @@ def _parse_agy_status(screen_text: str) -> dict[str, str]:
             if em:
                 info["model"] = em.group(1).strip()
                 info["effort"] = em.group(2).lower()
+                if em.group(3):
+                    info["executor_effort"] = em.group(3).lower()
             else:
                 eb = _BUILTIN_MODEL_EFFORT_RE.search(ln)
                 if eb:
@@ -286,26 +293,62 @@ def _is_orchestrator_model(model_name: str) -> bool:
     return model_name.strip().lower().startswith("orchestrator")
 
 
-def _read_orchestrator_effort(
-    model_name: str, settings_path: Path | None = None
+def _read_orchestrator_role(
+    role: str, settings_path: Path | None = None
 ) -> str:
-    """Return configured Planner effort for Orchestrator from agy settings (default 'high')."""
+    """Return configured model string for an Orchestrator role from agy settings."""
     path = settings_path or (Path.home() / ".gemini" / "antigravity-cli" / "settings.json")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        planner = str((data.get("orchestrator") or {}).get("planner") or "").strip()
+        return str((data.get("orchestrator") or {}).get(role) or "").strip()
     except Exception:
-        planner = ""
+        return ""
 
-    if planner:
-        m = _EFFORT_PAREN_RE.search(planner) or _EFFORT_SUFFIX_RE.search(planner)
+
+def _read_orchestrator_effort(
+    model_name: str, settings_path: Path | None = None, *, role: str = "planner"
+) -> str:
+    """Return configured effort for an Orchestrator role from agy settings."""
+    role_val = _read_orchestrator_role(role, settings_path)
+    if role_val:
+        m = _EFFORT_PAREN_RE.search(role_val) or _EFFORT_SUFFIX_RE.search(role_val)
         if m:
             return m.group(1).lower()
-    return "high"
+    return "medium" if role == "executor" else "high"
+
+
+def _orchestrator_role_model(
+    model_name: str, role: str, settings_path: Path | None = None
+) -> str:
+    """Resolve the Planner or Executor model name from an Orchestrator label or settings."""
+    m = re.search(r"\(([^)]+)\)\s*$", model_name.strip())
+    if m:
+        parts = [p.strip() for p in m.group(1).split("/")]
+        if len(parts) >= 2:
+            return parts[0] if role == "planner" else parts[1]
+        if role == "planner" and parts[0]:
+            return parts[0]
+    return _read_orchestrator_role(role, settings_path)
+
+
+def _clamp_effort_for_model(model_name: str, target_effort: str) -> str:
+    """Clamp target_effort down to the closest supported level for model_name."""
+    levels = _effort_levels_for_model(model_name, "")
+    tgt = target_effort.strip().lower()
+    if tgt in levels or tgt not in _EFFORT_ORDER:
+        return tgt
+    tgt_idx = _EFFORT_ORDER.index(tgt)
+    eligible = [lv for lv in levels if _EFFORT_ORDER.index(lv) <= tgt_idx]
+    return eligible[-1] if eligible else levels[0]
 
 
 def _parse_focused_planner_effort(screen_text: str) -> str | None:
     m = _PLANNER_FOCUSED_EFFORT_RE.search(screen_text)
+    return m.group(1).lower() if m else None
+
+
+def _parse_focused_executor_effort(screen_text: str) -> str | None:
+    m = _EXECUTOR_FOCUSED_EFFORT_RE.search(screen_text)
     return m.group(1).lower() if m else None
 
 
@@ -552,6 +595,7 @@ def _apply_orchestrator_effort(
     apps: set[str],
     fallback_key: str,
     target_effort: str,
+    executor_target: str | None = None,
 ) -> None:
     from kitty.fast_data_types import add_timer
 
@@ -559,6 +603,7 @@ def _apply_orchestrator_effort(
     if not visible:
         return
 
+    exec_target = executor_target or target_effort
     window_id = window.id
     inherited_draft = _cancel_stash(boss, window_id)
     effective_draft = draft or inherited_draft
@@ -587,7 +632,81 @@ def _apply_orchestrator_effort(
         "last_effort": "",
         "steps": 0,
         "retries": 0,
+        "executor_tabs": 0,
+        "last_tab_screen": "",
+        "left_planner_effort": False,
     }
+
+    def start_executor_or_commit(w: Any, scr: str, tick_now: float) -> None:
+        if "Executor" in scr:
+            w.send_key("tab")
+            state["phase"] = "waiting_executor_focus"
+            state["executor_tabs"] = 1
+            state["last_tab_screen"] = scr
+            state["left_planner_effort"] = _parse_focused_planner_effort(scr) is None
+            state["focus_sent_at"] = tick_now
+        else:
+            w.send_key("enter")
+            state["phase"] = "waiting_return"
+
+    def begin_stepping_or_done(
+        w: Any,
+        scr: str,
+        tick_now: float,
+        focused: str,
+        desired: str,
+        next_phase: str,
+        on_done: Any,
+    ) -> None:
+        if focused == desired:
+            on_done(w, scr, tick_now)
+            return
+        direction = _effort_step_direction(focused, desired)
+        if direction:
+            w.send_key(direction)
+            state["last_effort"] = focused
+            state["steps"] = 1
+            state["retries"] = 0
+            state["step_sent_at"] = tick_now
+            state["phase"] = next_phase
+        else:
+            on_done(w, scr, tick_now)
+
+    def step_focused_effort(
+        w: Any,
+        scr: str,
+        tick_now: float,
+        focused: str | None,
+        desired: str,
+        on_done: Any,
+    ) -> None:
+        if focused == desired:
+            on_done(w, scr, tick_now)
+        elif focused is not None and focused != state["last_effort"]:
+            state["last_effort"] = focused
+            state["retries"] = 0
+            direction = _effort_step_direction(focused, desired)
+            if direction and state["steps"] < _ORCH_MAX_STEPS:
+                w.send_key(direction)
+                state["steps"] += 1
+                state["step_sent_at"] = tick_now
+            else:
+                on_done(w, scr, tick_now)
+        elif tick_now - state["step_sent_at"] >= _ORCH_STEP_WAIT_S:
+            if state["retries"] < 1 and focused is not None:
+                direction = _effort_step_direction(focused, desired)
+                if direction:
+                    state["retries"] += 1
+                    w.send_key(direction)
+                    state["step_sent_at"] = tick_now
+                else:
+                    on_done(w, scr, tick_now)
+            else:
+                on_done(w, scr, tick_now)
+
+    def commit_picker(w: Any, _scr: str, _tick_now: float) -> None:
+        w.send_key("enter")
+        state["phase"] = "waiting_return"
 
     def on_tick(timer_id: int | None) -> None:
         w = boss.window_id_map.get(window_id)
@@ -646,55 +765,72 @@ def _apply_orchestrator_effort(
         if phase == "waiting_focus":
             focused = _parse_focused_planner_effort(scr)
             if focused is not None:
-                if focused == target_effort:
-                    w.send_key("enter")
-                    state["phase"] = "waiting_return"
-                else:
-                    direction = _effort_step_direction(focused, target_effort)
-                    if direction:
-                        w.send_key(direction)
-                        state["last_effort"] = focused
-                        state["steps"] = 1
-                        state["retries"] = 0
-                        state["step_sent_at"] = tick_now
-                        state["phase"] = "stepping"
-                    else:
-                        w.send_key("escape")
-                        state["phase"] = "waiting_return"
-            elif tick_now - state["focus_sent_at"] >= _MODEL_FILTER_WAIT_S:
+                begin_stepping_or_done(
+                    w, scr, tick_now, focused, target_effort, "stepping", start_executor_or_commit
+                )
+                return
+
+            exec_focused = _parse_focused_executor_effort(scr)
+            if exec_focused is not None:
+                begin_stepping_or_done(
+                    w, scr, tick_now, exec_focused, exec_target, "stepping_executor", commit_picker
+                )
+                return
+
+            if tick_now - state["focus_sent_at"] >= _MODEL_FILTER_WAIT_S:
                 w.send_key("escape")
                 state["phase"] = "waiting_return"
             return
 
         if phase == "stepping":
-            focused = _parse_focused_planner_effort(scr)
-            if focused == target_effort:
-                w.send_key("enter")
-                state["phase"] = "waiting_return"
-            elif focused is not None and focused != state["last_effort"]:
-                state["last_effort"] = focused
-                state["retries"] = 0
-                direction = _effort_step_direction(focused, target_effort)
-                if direction and state["steps"] < _ORCH_MAX_STEPS:
-                    w.send_key(direction)
-                    state["steps"] += 1
-                    state["step_sent_at"] = tick_now
-                else:
-                    w.send_key("enter")
-                    state["phase"] = "waiting_return"
-            elif tick_now - state["step_sent_at"] >= _ORCH_STEP_WAIT_S:
-                if state["retries"] < 1 and focused is not None:
-                    direction = _effort_step_direction(focused, target_effort)
-                    if direction:
-                        state["retries"] += 1
-                        w.send_key(direction)
-                        state["step_sent_at"] = tick_now
-                    else:
-                        w.send_key("enter")
-                        state["phase"] = "waiting_return"
-                else:
-                    w.send_key("enter")
-                    state["phase"] = "waiting_return"
+            step_focused_effort(
+                w,
+                scr,
+                tick_now,
+                _parse_focused_planner_effort(scr),
+                target_effort,
+                start_executor_or_commit,
+            )
+            return
+
+        if phase == "waiting_executor_focus":
+            focused = _parse_focused_executor_effort(scr)
+            if focused is not None:
+                begin_stepping_or_done(
+                    w, scr, tick_now, focused, exec_target, "stepping_executor", commit_picker
+                )
+                return
+
+            planner_focused = _parse_focused_planner_effort(scr)
+            if planner_focused is None:
+                state["left_planner_effort"] = True
+            elif state["left_planner_effort"]:
+                commit_picker(w, scr, tick_now)
+                return
+
+            timed_out = tick_now - state["focus_sent_at"] >= _ORCH_STEP_WAIT_S
+            screen_advanced = scr != state["last_tab_screen"] and (
+                state["executor_tabs"] > 1 or state["left_planner_effort"]
+            )
+            if screen_advanced or timed_out:
+                if state["executor_tabs"] < _ORCH_MAX_EXEC_TABS:
+                    w.send_key("tab")
+                    state["executor_tabs"] += 1
+                    state["last_tab_screen"] = scr
+                    state["focus_sent_at"] = tick_now
+                elif timed_out:
+                    commit_picker(w, scr, tick_now)
+            return
+
+        if phase == "stepping_executor":
+            step_focused_effort(
+                w,
+                scr,
+                tick_now,
+                _parse_focused_executor_effort(scr),
+                exec_target,
+                commit_picker,
+            )
             return
 
         if phase == "waiting_return":
@@ -729,6 +865,7 @@ def _run_agy_cycle_effort(
     status = _parse_agy_status(screen_text)
     model_name = status.get("model", "")
     screen_effort = status.get("effort", "")
+    screen_executor_effort = status.get("executor_effort", "")
     is_orch = _is_orchestrator_model(model_name)
 
     if not is_orch and not screen_effort:
@@ -741,15 +878,26 @@ def _run_agy_cycle_effort(
     cached = optimistic.get(window_id)
     ttl = _MODEL_OPTIMISTIC_TTL_S if is_orch else _EFFORT_OPTIMISTIC_TTL_S
     current_effort = ""
+    current_executor_effort = ""
     if cached is not None:
-        cached_model, cached_effort, cached_at = cached
+        if len(cached) == 4:
+            cached_model, cached_effort, cached_exec_effort, cached_at = cached
+        else:
+            cached_model, cached_effort, cached_at = cached
+            cached_exec_effort = ""
         if cached_model == model_name and now - cached_at <= ttl:
             current_effort = cached_effort
+            current_executor_effort = cached_exec_effort
     if not current_effort:
         current_effort = (
             (screen_effort or _read_orchestrator_effort(model_name))
             if is_orch
             else screen_effort
+        )
+    if is_orch and not current_executor_effort:
+        current_executor_effort = (
+            screen_executor_effort
+            or _read_orchestrator_effort(model_name, role="executor")
         )
 
     levels = _effort_levels_for_model(model_name, current_effort)
@@ -765,19 +913,48 @@ def _run_agy_cycle_effort(
             if isinstance(data, dict)
             else ""
         )
-        if not chosen or chosen == current_effort:
+        if not chosen:
             return
         w = b.window_id_map.get(target_wid)
         if w is None or w.destroyed or not _matches_foreground_app(w, apps):
             return
-        _boss_store(b, "_app_shortcut_effort_cache")[target_wid] = (
-            model_name,
-            chosen,
-            time.monotonic(),
-        )
         if is_orch:
-            _apply_orchestrator_effort(b, w, apps, fallback_key, chosen)
+            planner_model = _orchestrator_role_model(model_name, "planner") or model_name
+            executor_model = _orchestrator_role_model(model_name, "executor")
+            planner_target = _clamp_effort_for_model(planner_model, chosen)
+            executor_target = (
+                _clamp_effort_for_model(executor_model, chosen)
+                if executor_model
+                else chosen
+            )
+            if (
+                planner_target == current_effort
+                and executor_target == current_executor_effort
+            ):
+                return
+            _boss_store(b, "_app_shortcut_effort_cache")[target_wid] = (
+                model_name,
+                planner_target,
+                executor_target,
+                time.monotonic(),
+            )
+            _apply_orchestrator_effort(
+                b,
+                w,
+                apps,
+                fallback_key,
+                planner_target,
+                executor_target=executor_target,
+            )
         else:
+            if chosen == current_effort:
+                return
+            _boss_store(b, "_app_shortcut_effort_cache")[target_wid] = (
+                model_name,
+                chosen,
+                "",
+                time.monotonic(),
+            )
             _run_stash_cmd(b, w, apps, fallback_key, f"/effort {chosen}")
 
     def on_overlay_removed(target_wid: int, b: Any) -> None:
