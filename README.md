@@ -29,7 +29,7 @@
 
 `hyperagy` wraps `agy` directly inside **Kitty's in-process Python API** (zero subprocess latency) to give you:
 
-- **Prompt-preserving shortcuts & manual stash** — Trigger `/model`, `/clear`, or `/effort` *even when you already have a multi-line draft typed*, or press `Alt+X` anytime to stash your current draft, clear the prompt, and unstash/swap it back with `Alt+X` later. Your draft is stashed from Kitty's screen buffer and restored via bracketed paste.
+- **Prompt-preserving shortcuts & manual stash** — Trigger `/model`, `/clear`, `/compact`, or `/effort` *even when you already have a multi-line draft typed*, or press `Alt+X` anytime to stash your current draft, clear the prompt, and unstash/swap it back with `Alt+X` later. Your draft is stashed from Kitty's screen buffer and restored via bracketed paste.
 - **One-key thinking-level cycling** — Press `Shift+Tab` to open a clean single-line Kitty effort slider overlay (preselected with a `medium ↔ high` first-press toggle, then cycling on extra `Shift+Tab` presses through `low → medium → high → xhigh → low` on Neon/Hydrogen or `low → medium → high → low` on Carbon/Claude) and apply the selected effort on `Shift` release or `Enter` (via `/effort` on standalone models, or via `/model` Planner & Executor sliders on **Orchestrator**, clamped to each role's supported tiers), without losing your draft.
 - **One-key model cycling** — Press `Ctrl+P` to open a clean single-line Kitty model picker overlay (preselected to the next model in `Gemini 4 Neon → Gemini 4 Carbon → Gemini 4 Hydrogen → Orchestrator`, cycling on extra `Ctrl+P` presses) and apply the selected model via `/model` on `Ctrl` release or `Enter`, without losing your draft.
 - **Instant `plan` mode toggle** — Press `Ctrl+Shift+P` to jump straight into `[plan]` mode without losing your draft; press `Ctrl+Shift+P` again to return to your previous mode.
@@ -49,6 +49,7 @@
 | **`Ctrl + P`** | Cycle models (`Neon → Carbon → Hydrogen → Orchestrator`) *(stashes & restores draft)* | Normal `Ctrl+P` |
 | **`Shift + Tab`** | Cycle thinking level (`/effort <next>`) *(stashes & restores draft)* | Normal `Shift+Tab` |
 | **`Ctrl + L`** | Run `/clear` *(stashes & restores draft)* | Normal `Ctrl+L` |
+| **`Alt + S`** | Run `/compact` *(stashes & restores draft)* | Normal `Alt+S` |
 | **`Alt + X`** | Stash / unstash / swap prompt draft | Normal `Alt+X` *(also when prompt & stash are empty)* |
 | **`Alt + W`** | Open Git worktree picker & launch `agy` on a synced branch | Normal `Alt+W` *(e.g., `omp`'s own `Alt+W` extension)* |
 | **`Ctrl + Space`** | Open Kitty overlay switcher for all live sessions | Same (global Kitty overlay) |
