@@ -20,6 +20,9 @@ Arguments:
                                           unstash on next press, or swap if both are non-empty)
                     - `agy-worktree`:     open the Kitty Git worktree picker overlay to switch or
                                           launch agy in a sibling worktree on a new synced branch
+                    - `agy-overlay`:      launch an external script in a Kitty overlay with
+                                          HYPERAGY_APP_PID, HYPERAGY_APP_CWD, and
+                                          HYPERAGY_KITTY_WINDOW_ID
                     - `text`:             inject payload text without Enter
                     - `key`:              send one or more key chords via send_key
     payload       Text, mode name, `|`-separated model list, or key chords.
@@ -1248,6 +1251,60 @@ def _foreground_app_context(window: Any, apps: set[str]) -> tuple[str, str]:
     return cwd, path_env
 
 
+def _foreground_app_pid(window: Any, apps: set[str]) -> int | None:
+    """Return the PID of the first matching foreground process in `window`, or None."""
+    for proc in window.child.foreground_processes:
+        cmdline = proc.get("cmdline") or []
+        if not (cmdline and os.path.basename(cmdline[0]) in apps):
+            continue
+        pid = proc.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            return pid
+    return None
+
+
+def _build_overlay_launch_args(
+    script_path: str,
+    extra_args: list[str],
+    cwd: str,
+    path_env: str,
+    app_pid: int | None,
+    source_window_id: int,
+) -> list[str]:
+    args = [
+        "--type=overlay",
+        f"--source-window=id:{source_window_id}",
+        f"--cwd={cwd}",
+        f"--env=PATH={path_env}",
+        f"--env=HYPERAGY_APP_CWD={cwd}",
+        f"--env=HYPERAGY_KITTY_WINDOW_ID={source_window_id}",
+    ]
+    if app_pid is not None:
+        args.append(f"--env=HYPERAGY_APP_PID={app_pid}")
+    args.extend(["--", os.path.expanduser(script_path), *extra_args])
+    return args
+
+
+def _run_agy_overlay(
+    boss: Any, window: Any, apps: set[str], fallback_key: str, payload: list[str]
+) -> None:
+    if not payload:
+        return
+    visible, _, _ = _parse_agy_prompt(window.as_text())
+    if not visible:
+        window.send_key(fallback_key)
+        return
+    cwd, path_env = _foreground_app_context(window, apps)
+    app_pid = _foreground_app_pid(window, apps)
+    script_path = os.path.expanduser(payload[0])
+    extra_args = payload[1:]
+    boss.launch(
+        *_build_overlay_launch_args(
+            script_path, extra_args, cwd, path_env, app_pid, window.id
+        )
+    )
+
+
 def _build_worktree_launch_args(
     cwd: str, path_env: str, agy_bin: str, source_window_id: int
 ) -> list[str]:
@@ -1345,6 +1402,8 @@ def handle_result(
         _run_agy_stash(boss, window, apps, fallback_key)
     elif mode == "agy-worktree":
         _run_agy_worktree(boss, window, apps, fallback_key)
+    elif mode == "agy-overlay" and payload:
+        _run_agy_overlay(boss, window, apps, fallback_key, payload)
     elif mode == "text" and payload:
         window.write_to_child(" ".join(payload))
     elif mode == "key" and payload:

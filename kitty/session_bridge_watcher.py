@@ -24,6 +24,9 @@ except ImportError:  # pragma: no cover - allows importing outside Kitty in unit
     add_timer = None  # type: ignore[assignment]
 
 SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
+BADGES_DIR = Path(
+    os.environ.get("HYPERAGY_BADGES_DIR") or (Path.home() / ".cache" / "hyperagy" / "badges")
+)
 _REAP_INTERVAL_S = 2.0
 _CLOSE_RECHECK_DELAY_S = 0.5
 
@@ -256,6 +259,62 @@ def reap_stale_sessions(sessions_dir: Path | None = None) -> int:
     return removed
 
 
+def _should_reap_badge_dir(pid: int, badge_files: list[Path]) -> bool:
+    if pid <= 1 or not is_pid_alive(pid):
+        return True
+    info = read_proc_info(pid)
+    if info is None:
+        return False
+    comm, _state, _ppid, start = info
+    if comm != "agy":
+        return True
+    if not badge_files:
+        return True
+    has_start_time = False
+    for path in badge_files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("startTime") is not None:
+            has_start_time = True
+            if data.get("startTime") == start:
+                return False
+    return has_start_time
+
+
+def reap_stale_badges(badges_dir: Path | None = None) -> int:
+    """Prune per-PID badge directories belonging to dead or PID-reused agy sessions."""
+    base_dir = badges_dir or BADGES_DIR
+    if not base_dir.exists():
+        return 0
+    removed = 0
+    for entry in base_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        try:
+            pid = int(entry.name)
+        except ValueError:
+            continue
+        try:
+            badge_files = list(entry.glob("*.json"))
+        except Exception:
+            continue
+        if not _should_reap_badge_dir(pid, badge_files):
+            continue
+        for p in badge_files:
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except Exception:
+                pass
+        try:
+            entry.rmdir()
+        except Exception:
+            pass
+    return removed
+
+
 def nudge_agy_statusline(pid: int) -> bool:
     """Send SIGWINCH to a live agy process so it re-runs its statusLine script."""
     if pid <= 1:
@@ -371,11 +430,13 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
             if isinstance(sig_map, dict):
                 sig_map.pop(win_id, None)
         cleanup_closed_window(kitty_pid, win_id)
+        reap_stale_badges()
         _refresh_active_window_if_focused(boss, kitty_pid, force=False)
         if add_timer is not None:
             def _recheck(_timer_id: int | None = None) -> None:
                 try:
                     cleanup_closed_window(kitty_pid, win_id)
+                    reap_stale_badges()
                     _refresh_active_window_if_focused(boss, kitty_pid, force=False)
                 except Exception:
                     pass
@@ -394,6 +455,7 @@ def on_load(boss: Any, data: dict[str, Any]) -> None:
         def _periodic_sweep(_timer_id: int | None = None) -> None:
             try:
                 reap_stale_sessions()
+                reap_stale_badges()
                 active = getattr(boss, "active_window", None)
                 if (
                     active is not None

@@ -124,8 +124,25 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 | `agy-cycle-effort` | Open Kitty effort slider overlay and apply selected level via `/effort` or Orchestrator `/model` (with draft stash) | `map shift+tab kitten app_shortcut.py agy shift+tab agy-cycle-effort` |
 | `agy-stash` | Toggle-stash current prompt draft (stash, unstash, or swap) | `map alt+x kitten app_shortcut.py agy alt+x agy-stash` |
 | `agy-worktree` | Open Git worktree picker overlay, sync `main`, create branch, and launch `agy` in a new Kitty tab | `map alt+w kitten app_shortcut.py agy alt+w agy-worktree` |
+| `agy-overlay` | Launch an external overlay script with `HYPERAGY_APP_PID`, `HYPERAGY_APP_CWD`, and `HYPERAGY_KITTY_WINDOW_ID` | `map alt+o kitten app_shortcut.py agy alt+o agy-overlay ~/.local/bin/my-overlay` |
 | `text` | Inject text without pressing `Enter` | `map alt+g kitten app_shortcut.py agy alt+g text /goal` |
 | `key` | Send one or more key chords via Kitty's `send_key` | `map alt+k kitten app_shortcut.py agy alt+k key ctrl+l` |
+
+### Per-PID Status-Line Badges
+
+`agy/statusline.py` reads optional JSON badge files from `~/.cache/hyperagy/badges/<agy_pid>/*.json` (override with `HYPERAGY_BADGES_DIR`) so local plugins or tools can display per-session pills alongside the git and subagent indicators:
+
+```json
+{
+  "pid": 12345,
+  "startTime": 987654,
+  "text": "★ env",
+  "color": "blue",
+  "order": 10
+}
+```
+
+Supported `color` values are `accent`, `pink`, `rose`, `mauve` (default), `blue`, `green`, `peach`, `red`, `text`, and `muted`. ANSI escapes and control characters are stripped, `startTime` guards against PID reuse, and `session_bridge_watcher.py` automatically prunes stale badge directories when an `agy` process exits.
 
 ---
 

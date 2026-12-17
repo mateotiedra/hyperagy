@@ -1153,5 +1153,119 @@ class TestKittySessionBridgeWatcher(unittest.TestCase):
                 kill_mock.assert_not_called()
 
 
+class TestGenericStatusBadges(unittest.TestCase):
+    def test_read_session_badges_filters_orders_sanitizes_and_renders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            badges_root = Path(tmp) / "badges"
+            pid_dir = badges_root / "7701"
+            pid_dir.mkdir(parents=True)
+
+            # Corrupt JSON is skipped safely
+            (pid_dir / "00_corrupt.json").write_text("{not json", encoding="utf-8")
+            # Wrong PID is skipped
+            (pid_dir / "01_wrong_pid.json").write_text(
+                json.dumps({"pid": 9999, "startTime": 500, "text": "wrong"}),
+                encoding="utf-8",
+            )
+            # Stale startTime is skipped
+            (pid_dir / "02_stale.json").write_text(
+                json.dumps({"pid": 7701, "startTime": 111, "text": "stale"}),
+                encoding="utf-8",
+            )
+            # Order 20 with ANSI + newlines + long label gets sanitized and capped
+            (pid_dir / "b_second.json").write_text(
+                json.dumps(
+                    {
+                        "pid": 7701,
+                        "startTime": 500,
+                        "text": "\033[31msecond\n\tbadge\033[0m " + ("x" * 60),
+                        "color": "green",
+                        "order": 20,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Order 5 appears first
+            (pid_dir / "a_first.json").write_text(
+                json.dumps(
+                    {
+                        "pid": 7701,
+                        "startTime": 500,
+                        "text": "🐳 alpha",
+                        "color": "blue",
+                        "order": 5,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            badges = statusline_mod.read_session_badges(7701, 500, badges_root)
+            self.assertEqual(len(badges), 2)
+            self.assertEqual(statusline_mod.ANSI_RE.sub("", badges[0]), "🐳 alpha")
+            plain_second = statusline_mod.ANSI_RE.sub("", badges[1])
+            self.assertTrue(plain_second.startswith("second badge "))
+            self.assertLessEqual(len(plain_second), 40)
+            self.assertTrue(plain_second.endswith("…"))
+            self.assertNotIn("\n", plain_second)
+            self.assertNotIn("\033[31m", badges[1])
+            self.assertIn(statusline_mod.C_GREEN, badges[1])
+
+            # Integration through statusline.main()
+            payload = {
+                "terminal_width": 120,
+                "cwd": tmp,
+                "conversation_title": "Test",
+                "cycle_mode": "default",
+                "model": {"display_name": "Gemini 4 Neon", "effort": "high"},
+            }
+            out = io.StringIO()
+            with (
+                patch.object(statusline_mod, "BADGES_DIR", badges_root),
+                patch.object(statusline_mod, "sync_session_bridge", return_value=None),
+                patch.object(statusline_mod, "find_agy_process", return_value=(7701, 500)),
+                patch.object(statusline_mod.sys, "stdin", io.StringIO(json.dumps(payload))),
+                contextlib.redirect_stdout(out),
+            ):
+                statusline_mod.main()
+            rendered = statusline_mod.ANSI_RE.sub("", out.getvalue())
+            self.assertIn("🐳 alpha", rendered)
+
+    def test_reap_stale_badges_cleans_dead_and_reused_pids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            badges_root = Path(tmp) / "badges"
+            dead_dir = badges_root / "8101"
+            reused_non_agy = badges_root / "8102"
+            reused_agy_diff_start = badges_root / "8103"
+            live_agy = badges_root / "8104"
+            for d in (dead_dir, reused_non_agy, reused_agy_diff_start, live_agy):
+                d.mkdir(parents=True)
+            (dead_dir / "b.json").write_text(json.dumps({"pid": 8101, "startTime": 10}))
+            (reused_non_agy / "b.json").write_text(json.dumps({"pid": 8102, "startTime": 10}))
+            (reused_agy_diff_start / "b.json").write_text(json.dumps({"pid": 8103, "startTime": 10}))
+            (live_agy / "b.json").write_text(json.dumps({"pid": 8104, "startTime": 999}))
+
+            def fake_alive(pid: int) -> bool:
+                return pid != 8101
+
+            def fake_proc(pid: int):
+                if pid == 8102:
+                    return ("zsh", "S", 1, 10)
+                if pid in (8103, 8104):
+                    return ("agy", "S", 1, 999)
+                return None
+
+            with (
+                patch.object(watcher_mod, "is_pid_alive", side_effect=fake_alive),
+                patch.object(watcher_mod, "read_proc_info", side_effect=fake_proc),
+            ):
+                removed = watcher_mod.reap_stale_badges(badges_root)
+
+            self.assertEqual(removed, 3)
+            self.assertFalse(dead_dir.exists())
+            self.assertFalse(reused_non_agy.exists())
+            self.assertFalse(reused_agy_diff_start.exists())
+            self.assertTrue((live_agy / "b.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

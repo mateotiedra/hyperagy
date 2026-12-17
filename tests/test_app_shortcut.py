@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -1112,6 +1113,120 @@ class TestAgyWorktreeShortcut(unittest.TestCase):
                     "--env=PATH=/agy/bin:/usr/bin",
                     "--",
                     "/agy/bin/agy",
+                )
+            ],
+        )
+
+
+class TestAgyOverlayShortcut(unittest.TestCase):
+    def test_foreground_app_pid_and_build_overlay_launch_args(self) -> None:
+        win = type(
+            "Win",
+            (),
+            {
+                "child": type(
+                    "Child",
+                    (),
+                    {
+                        "foreground_processes": [
+                            {"pid": 0, "cmdline": ["zsh"]},
+                            {"pid": 4242, "cmdline": ["/usr/bin/agy"]},
+                        ]
+                    },
+                )()
+            },
+        )()
+        self.assertEqual(app_shortcut._foreground_app_pid(win, {"agy"}), 4242)
+        self.assertIsNone(app_shortcut._foreground_app_pid(win, {"omp"}))
+
+        expanded = os.path.expanduser("~/bin/my-overlay")
+        with_pid = app_shortcut._build_overlay_launch_args(
+            "~/bin/my-overlay", ["--flag", "x"], "/repo", "/bin", 4242, 77
+        )
+        self.assertEqual(
+            with_pid,
+            [
+                "--type=overlay",
+                "--source-window=id:77",
+                "--cwd=/repo",
+                "--env=PATH=/bin",
+                "--env=HYPERAGY_APP_CWD=/repo",
+                "--env=HYPERAGY_KITTY_WINDOW_ID=77",
+                "--env=HYPERAGY_APP_PID=4242",
+                "--",
+                expanded,
+                "--flag",
+                "x",
+            ],
+        )
+        without_pid = app_shortcut._build_overlay_launch_args(
+            "/abs/overlay.py", [], "/repo", "/bin", None, 77
+        )
+        self.assertNotIn("--env=HYPERAGY_APP_PID=", " ".join(without_pid))
+        self.assertEqual(without_pid[-2:], ["--", "/abs/overlay.py"])
+
+    def test_run_agy_overlay_respects_prompt_visibility_and_launches(self) -> None:
+        class DummyChild:
+            def __init__(self, cwd: str) -> None:
+                self.foreground_processes = [
+                    {"pid": 9876, "cmdline": ["agy"], "cwd": cwd}
+                ]
+
+        class DummyWindow:
+            def __init__(self, screen: str, cwd: str) -> None:
+                self.id = 88
+                self.screen = screen
+                self.cwd_of_child = cwd
+                self.child = DummyChild(cwd)
+                self.keys: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screen
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.launch_calls: list[tuple[str, ...]] = []
+
+            def launch(self, *args: str) -> None:
+                self.launch_calls.append(args)
+
+        prompt_screen = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[default]  ─7%──────────────────────|──────────────────────1M─  Gemini 4 Neon (medium)\n"
+        )
+        overlay_screen = "Select a model:\n  > Gemini 4 Neon\nEsc to cancel\n"
+
+        boss = DummyBoss()
+        hidden_win = DummyWindow(overlay_screen, "/repo/app")
+        app_shortcut._run_agy_overlay(boss, hidden_win, {"agy"}, "alt+o", ["/tmp/ov.py"])
+        self.assertEqual(hidden_win.keys, ["alt+o"])
+        self.assertEqual(boss.launch_calls, [])
+
+        win = DummyWindow(prompt_screen, "/repo/app")
+        with patch.object(app_shortcut, "_read_proc_env_var", return_value="/agy/bin:/usr/bin"):
+            app_shortcut._run_agy_overlay(
+                boss, win, {"agy"}, "alt+o", ["~/ov.py", "--mode", "fast"]
+            )
+        self.assertEqual(
+            boss.launch_calls,
+            [
+                (
+                    "--type=overlay",
+                    "--source-window=id:88",
+                    "--cwd=/repo/app",
+                    "--env=PATH=/agy/bin:/usr/bin",
+                    "--env=HYPERAGY_APP_CWD=/repo/app",
+                    "--env=HYPERAGY_KITTY_WINDOW_ID=88",
+                    "--env=HYPERAGY_APP_PID=9876",
+                    "--",
+                    os.path.expanduser("~/ov.py"),
+                    "--mode",
+                    "fast",
                 )
             ],
         )

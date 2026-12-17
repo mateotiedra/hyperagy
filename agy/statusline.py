@@ -25,6 +25,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
+BADGES_DIR = Path(
+    os.environ.get("HYPERAGY_BADGES_DIR") or (Path.home() / ".cache" / "hyperagy" / "badges")
+)
 SETTINGS_PATH = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
 _EFFORT_PAREN_RE = re.compile(r"\((none|minimal|low|medium|high|xhigh|max)\)\s*$", re.I)
 _EFFORT_SUFFIX_RE = re.compile(r"-(none|minimal|low|medium|high|xhigh|max)$", re.I)
@@ -47,6 +50,21 @@ C_MUTED = "\033[38;2;125;107;132m"     # #7d6b84 muted plum
 C_BAR_EMPTY = "\033[38;2;79;68;88m"    # #4f4458 subtle bar track
 
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+_BADGE_COLORS: dict[str, str] = {
+    "accent": C_ACCENT,
+    "pink": C_PINK,
+    "rose": C_ROSE,
+    "mauve": C_MAUVE,
+    "blue": C_BLUE,
+    "green": C_GREEN,
+    "peach": C_PEACH,
+    "red": C_RED,
+    "text": C_TEXT,
+    "muted": C_MUTED,
+}
+_BADGE_MAX_LEN = 40
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 EFFORT_ICONS = {
     "none": "◌",
@@ -630,6 +648,60 @@ def format_model(model: dict[str, Any] | None, *, settings_path: Path | None = N
     return f"{C_PINK}{name}{RESET}"
 
 
+def _sanitize_badge_text(text: str) -> str:
+    """Strip ANSI/control sequences and cap badge label length for safe statusline rendering."""
+    cleaned = ANSI_RE.sub("", text)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = _CONTROL_CHAR_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    if len(cleaned) > _BADGE_MAX_LEN:
+        cleaned = cleaned[: _BADGE_MAX_LEN - 1].rstrip() + "…"
+    return cleaned
+
+
+def read_session_badges(
+    agy_pid: int,
+    agy_start: int | None,
+    badges_dir: Path | None = None,
+) -> list[str]:
+    """Read optional per-PID status badges from `<badges_dir>/<agy_pid>/*.json`."""
+    pid_dir = (badges_dir or BADGES_DIR) / str(agy_pid)
+    try:
+        if not pid_dir.is_dir():
+            return []
+        files = sorted(pid_dir.glob("*.json"), key=lambda p: p.name)
+    except Exception:
+        return []
+
+    entries: list[tuple[int, str, str]] = []
+    for path in files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("pid") != agy_pid:
+            continue
+        stored_start = data.get("startTime")
+        if stored_start is not None and agy_start is not None and stored_start != agy_start:
+            continue
+        raw_text = data.get("text")
+        if not isinstance(raw_text, str):
+            continue
+        clean_text = _sanitize_badge_text(raw_text)
+        if not clean_text:
+            continue
+        raw_order = data.get("order", 100)
+        order = raw_order if isinstance(raw_order, int) and not isinstance(raw_order, bool) else 100
+        color_name = str(data.get("color") or "mauve").lower()
+        color = _BADGE_COLORS.get(color_name, C_MAUVE)
+        entries.append((order, path.name, f"{color}{clean_text}{RESET}"))
+
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in entries]
+
+
 def main() -> None:
     try:
         raw = sys.stdin.read()
@@ -638,6 +710,7 @@ def main() -> None:
         payload = {}
 
     bridge_counts = sync_session_bridge(payload)
+    agy_proc = find_agy_process()
 
     width = max(40, int(payload.get("terminal_width") or 100) - 2)
     cwd = payload.get("cwd") or (payload.get("workspace") or {}).get("current_dir") or os.getcwd()
@@ -652,7 +725,7 @@ def main() -> None:
         segs.append(f"{C_TEXT}{wk}/{tot}{RESET}")
         widget_str = f" {C_MUTED}·{RESET} ".join(segs)
 
-    # Line 1 left: session_name > path  git  subagents
+    # Line 1 left: session_name > path  git  subagents  badges
     tail_left: list[str] = [f"{C_BLUE}📁 {abbrev_path(cwd, 16)}{RESET}"]
     vcs = payload.get("vcs") or {}
     if vcs.get("type") == "git" or (Path(cwd) / ".git").exists():
@@ -664,6 +737,9 @@ def main() -> None:
     running_subs = sum(1 for s in subagents if s.get("status") in ("running", "waiting"))
     if running_subs:
         tail_left.append(f"{C_PEACH}⚡{running_subs}{RESET}")
+
+    if agy_proc is not None:
+        tail_left.extend(read_session_badges(agy_proc[0], agy_proc[1]))
 
     tail_left_str = " ".join(tail_left)
 
