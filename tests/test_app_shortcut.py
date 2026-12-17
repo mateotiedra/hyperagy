@@ -718,10 +718,10 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             for idx in range(1, len(win.screens)):
                 win.screen_idx = idx
                 cb(1)
-            self.assertEqual(win.written, [b"\x7f" * 20, "/model"])
+            self.assertEqual(win.written, ["/model"])
             self.assertEqual(
                 win.keys,
-                ["down", "down", "ctrl+e", "enter", "tab", "right", "tab", "tab", "right", "right", "enter"],
+                ["down", "down", "ctrl+e", "ctrl+u", "enter", "tab", "right", "tab", "tab", "right", "right", "enter"],
             )
             self.assertEqual(win.pasted, ["keep this draft"])
 
@@ -1231,6 +1231,383 @@ class TestAgyOverlayShortcut(unittest.TestCase):
                 )
             ],
         )
+
+
+class TestPromptClearingAndModelSelection(unittest.TestCase):
+    def _kitty_stubs(self, timers: list[object]):
+        def fake_add_timer(cb, *_args, **_kwargs):
+            timers.append(cb)
+            return len(timers)
+
+        fast_data_types = types.ModuleType("kitty.fast_data_types")
+        fast_data_types.add_timer = fake_add_timer
+        fast_data_types.remove_timer = lambda *_args, **_kwargs: None
+        kitty_pkg = types.ModuleType("kitty")
+        kitty_pkg.fast_data_types = fast_data_types
+        return {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}
+
+    def _make_prompt(self, lines: list[str], model: str = "Orchestrator (Neon)") -> str:
+        body = [f"> {lines[0]}" if lines else ">"]
+        for extra in lines[1:]:
+            body.append(f"  {extra}" if extra else "")
+        return "\n".join(
+            [
+                "──────────────────────────────────────────────────────────────────────────────────────",
+                *body,
+                "──────────────────────────────────────────────────────────────────────────────────────",
+                f"[default]  ─7%──────────────────────|──────────────────────1M─  {model}",
+            ]
+        )
+
+    def _make_picker(self, target_model: str) -> str:
+        return "\n".join(
+            [
+                "Switch Model",
+                f"  Search: {target_model}",
+                f"> {target_model}",
+                "Keyboard: ↑/↓ Navigate  enter Select  esc Go Back",
+            ]
+        )
+
+    def test_clear_prompt_fast_and_fallback_paths(self) -> None:
+        class DummyWin:
+            def __init__(self) -> None:
+                self.keys: list[str] = []
+                self.written: list[object] = []
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+
+        w1 = DummyWin()
+        app_shortcut._clear_prompt(w1, "hello", 1)
+        self.assertEqual(w1.keys, ["down", "down", "ctrl+e", "ctrl+u"])
+        self.assertEqual(w1.written, [])
+
+        w3 = DummyWin()
+        app_shortcut._clear_prompt(w3, "a\nb\nc", 3)
+        self.assertEqual(
+            w3.keys,
+            ["down", "down", "down", "down", "ctrl+e", "ctrl+u", "ctrl+e", "ctrl+u", "ctrl+e", "ctrl+u"],
+        )
+        self.assertEqual(w3.written, [b"\x7f", b"\x7f"])
+
+        w_fb = DummyWin()
+        app_shortcut._clear_prompt(w_fb, "hello", 2, fallback_backspace=True)
+        self.assertEqual(w_fb.keys, ["down", "down", "down", "ctrl+e"])
+        self.assertEqual(w_fb.written, [b"\x7f" * 11])
+
+    def test_apply_model_selection_long_draining_prompt_does_not_abort_or_spam(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 101
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[object] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        long_draft = "word " * 100
+        screens = [
+            self._make_prompt([long_draft]),
+            self._make_prompt(["word " * 85]),
+            self._make_prompt(["word " * 70]),
+            self._make_prompt(["word " * 55]),
+            self._make_prompt(["word " * 40]),
+            self._make_prompt(["word " * 25]),
+            self._make_prompt(["word " * 10]),
+            self._make_prompt([]),
+            "Switch Model\n  Search:\n> Orchestrator\n",
+            self._make_picker("Gemini 4 Neon"),
+            self._make_prompt([], model="Gemini 4 Neon (medium)"),
+        ]
+
+        timers: list[object] = []
+        now_box = [100.0]
+
+        def fake_monotonic() -> float:
+            now_box[0] += 0.06
+            return now_box[0]
+
+        boss = DummyBoss()
+        win = DummyWindow(screens)
+        boss.window_id_map[win.id] = win
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            app_shortcut._apply_model_selection(boss, win, {"agy"}, "Gemini 4 Neon")
+            cb = timers[-1]
+            for idx in range(1, len(screens)):
+                win.screen_idx = idx
+                cb(1)
+
+        self.assertEqual(win.written, ["/model", "Gemini 4 Neon"])
+        self.assertEqual(win.keys, ["down", "down", "ctrl+e", "ctrl+u", "enter", "enter"])
+        self.assertEqual(win.pasted, [long_draft.rstrip()])
+        self.assertNotIn(win.id, getattr(boss, "_app_shortcut_stashes", {}))
+
+    def test_apply_model_selection_tolerates_transient_flicker_during_clearing(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 102
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[object] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        draft = "keep this draft across flicker"
+        screens = [
+            self._make_prompt([draft]),
+            "rendering...",  # transient vis=False tick during clearing
+            self._make_prompt([]),
+            "Switch Model\n  Search:\n",
+            self._make_picker("Gemini 4 Hydrogen"),
+            self._make_prompt([], model="Gemini 4 Hydrogen (medium)"),
+        ]
+
+        timers: list[object] = []
+        now_box = [200.0]
+
+        def fake_monotonic() -> float:
+            now_box[0] += 0.06
+            return now_box[0]
+
+        boss = DummyBoss()
+        win = DummyWindow(screens)
+        boss.window_id_map[win.id] = win
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            app_shortcut._apply_model_selection(boss, win, {"agy"}, "Gemini 4 Hydrogen")
+            cb = timers[-1]
+            for idx in range(1, len(screens)):
+                win.screen_idx = idx
+                cb(1)
+
+        self.assertEqual(win.written, ["/model", "Gemini 4 Hydrogen"])
+        self.assertEqual(win.pasted, [draft])
+
+    def test_apply_model_selection_retries_with_backspace_fallback_when_stalled(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 103
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[object] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        draft = "stalled draft"
+        screens = [
+            self._make_prompt([draft]),
+            self._make_prompt([draft]),  # +0.10s: stalled, before _CLEAR_RETRY_IDLE_S
+            self._make_prompt([draft]),  # +0.30s: stalled >= 0.25s -> triggers fallback_backspace
+            self._make_prompt([]),
+            "Switch Model\n  Search:\n",
+            self._make_picker("Gemini 4 Neon"),
+            self._make_prompt([], model="Gemini 4 Neon (medium)"),
+        ]
+
+        timers: list[object] = []
+        times = iter([10.0, 10.10, 10.30, 10.36, 10.42, 10.48, 10.54])
+
+        boss = DummyBoss()
+        win = DummyWindow(screens)
+        boss.window_id_map[win.id] = win
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            app_shortcut._apply_model_selection(boss, win, {"agy"}, "Gemini 4 Neon")
+            cb = timers[-1]
+            for idx in range(1, len(screens)):
+                win.screen_idx = idx
+                cb(1)
+
+        self.assertEqual(win.written, [b"\x7f" * (len(draft) + 5), "/model", "Gemini 4 Neon"])
+        self.assertEqual(win.pasted, [draft])
+
+    def test_retrigger_mid_clear_preserves_full_inherited_draft(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 104
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[object] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        full_draft = "complete original user prompt"
+        truncated_draft = "complete orig"
+        screens = [
+            self._make_prompt([full_draft]),
+            self._make_prompt([truncated_draft]),  # screen during mid-clear re-trigger
+            self._make_prompt([]),
+            "Switch Model\n  Search:\n",
+            self._make_picker("Gemini 4 Hydrogen"),
+            self._make_prompt([], model="Gemini 4 Hydrogen (medium)"),
+        ]
+
+        timers: list[object] = []
+        now_box = [300.0]
+
+        def fake_monotonic() -> float:
+            now_box[0] += 0.06
+            return now_box[0]
+
+        boss = DummyBoss()
+        win = DummyWindow(screens)
+        boss.window_id_map[win.id] = win
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=fake_monotonic),
+        ):
+            app_shortcut._apply_model_selection(boss, win, {"agy"}, "Gemini 4 Neon")
+            win.screen_idx = 1
+            app_shortcut._apply_model_selection(boss, win, {"agy"}, "Gemini 4 Hydrogen")
+            cb = timers[-1]
+            for idx in range(2, len(screens)):
+                win.screen_idx = idx
+                cb(1)
+
+        self.assertEqual(win.pasted, [full_draft])
+
+    def test_waiting_picker_timeout_restores_draft(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 105
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[object] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        draft = "restore me if picker times out"
+        screens = [
+            self._make_prompt([draft]),
+            self._make_prompt([]),
+            self._make_prompt([]),  # picker never opened after >= _MODEL_PICKER_WAIT_S
+        ]
+
+        timers: list[object] = []
+        times = iter([50.0, 50.06, 52.5])
+
+        boss = DummyBoss()
+        win = DummyWindow(screens)
+        boss.window_id_map[win.id] = win
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            app_shortcut._apply_model_selection(boss, win, {"agy"}, "Gemini 4 Neon")
+            cb = timers[-1]
+            win.screen_idx = 1
+            cb(1)
+            win.screen_idx = 2
+            cb(1)
+
+        self.assertEqual(win.pasted, [draft])
+        self.assertNotIn(win.id, getattr(boss, "_app_shortcut_stashes", {}))
 
 
 if __name__ == "__main__":

@@ -51,6 +51,8 @@ _POLL_INTERVAL_S = 0.06
 _INSTANT_CMD_GRACE_S = 0.45
 _MAX_WATCH_S = 300.0
 _MAX_CLEAR_ATTEMPTS = 3
+_CLEAR_RETRY_IDLE_S = 0.25
+_CLEAR_TIMEOUT_S = 3.0
 
 _MODE_POLL_INTERVAL_S = 0.08
 _MODE_STEP_WAIT_S = 0.35
@@ -378,12 +380,62 @@ def _read_agy_prompt(window: Any) -> tuple[bool, str, int]:
     return _parse_agy_prompt(window.as_text(), window.as_text(as_ansi=True))
 
 
-def _clear_prompt(window: Any, text: str, line_count: int) -> None:
-    for _ in range(line_count + 1):
+def _clear_prompt(
+    window: Any, text: str, line_count: int, *, fallback_backspace: bool = False
+) -> None:
+    lines = max(1, line_count)
+    for _ in range(lines + 1):
         window.send_key("down")
-    window.send_key("ctrl+e")
-    delete_count = len(text) + line_count + 4
-    window.write_to_child(b"\x7f" * delete_count)
+    if fallback_backspace:
+        window.send_key("ctrl+e")
+        delete_count = len(text) + lines + 4
+        window.write_to_child(b"\x7f" * delete_count)
+        return
+    for i in range(lines):
+        window.send_key("ctrl+e")
+        window.send_key("ctrl+u")
+        if i < lines - 1:
+            window.write_to_child(b"\x7f")
+
+
+def _init_clear_state(draft: str, now: float) -> dict[str, Any]:
+    """Initialize progress-tracking state for prompt clearing."""
+    return {
+        "clear_attempts": 1 if draft else 0,
+        "clear_started_at": now,
+        "clear_last_len": len(draft),
+        "clear_last_progress_at": now,
+    }
+
+
+def _advance_clearing(
+    window: Any,
+    state: dict[str, Any],
+    vis: bool,
+    cur_text: str,
+    cur_lines: int,
+    now: float,
+) -> str:
+    """Advance the prompt-clearing phase without cancelling while text is draining."""
+    if vis and not cur_text:
+        return "cleared"
+    if now - state["clear_started_at"] >= _CLEAR_TIMEOUT_S:
+        return "failed"
+    if not vis:
+        return "pending"
+    if len(cur_text) < state["clear_last_len"]:
+        state["clear_last_len"] = len(cur_text)
+        state["clear_last_progress_at"] = now
+        return "pending"
+    if now - state["clear_last_progress_at"] >= _CLEAR_RETRY_IDLE_S:
+        if state["clear_attempts"] < _MAX_CLEAR_ATTEMPTS:
+            state["clear_attempts"] += 1
+            state["clear_last_len"] = len(cur_text)
+            state["clear_last_progress_at"] = now
+            _clear_prompt(window, cur_text, cur_lines, fallback_backspace=True)
+            return "pending"
+        return "failed"
+    return "pending"
 
 
 def _boss_store(boss: Any, attr: str) -> dict[Any, Any]:
@@ -449,13 +501,14 @@ def _run_stash_cmd(
 
     window_id = window.id
     inherited_draft = _cancel_stash(boss, window_id)
-    effective_draft = draft or inherited_draft
+    effective_draft = inherited_draft or draft
 
     if not effective_draft:
         window.write_to_child(cmd_text)
         window.send_key("enter")
         return
 
+    now = time.monotonic()
     if draft:
         _clear_prompt(window, draft, line_count)
         initial_phase = "clearing"
@@ -465,13 +518,13 @@ def _run_stash_cmd(
         window.write_to_child(cmd_text)
         window.send_key("enter")
         initial_phase = "waiting_overlay"
-        cmd_sent_at = time.monotonic()
+        cmd_sent_at = now
 
     state: dict[str, Any] = {
         "phase": initial_phase,
-        "clear_attempts": 1 if draft else 0,
-        "started_at": time.monotonic(),
+        "started_at": now,
         "cmd_sent_at": cmd_sent_at,
+        **_init_clear_state(draft, now),
     }
 
     def on_tick(timer_id: int | None) -> None:
@@ -490,15 +543,15 @@ def _run_stash_cmd(
         phase = state["phase"]
 
         if phase == "clearing":
-            if vis and not cur_text:
+            status = _advance_clearing(w, state, vis, cur_text, cur_lines, now)
+            if status == "cleared":
                 w.write_to_child(cmd_text)
                 w.send_key("enter")
                 state["phase"] = "waiting_overlay"
                 state["cmd_sent_at"] = now
-            elif vis and state["clear_attempts"] < _MAX_CLEAR_ATTEMPTS:
-                state["clear_attempts"] += 1
-                _clear_prompt(w, cur_text, cur_lines)
-            else:
+            elif status == "failed":
+                if vis and not cur_text and effective_draft:
+                    w.paste_text(effective_draft)
                 _cancel_stash(boss, window_id)
             return
 
@@ -608,7 +661,7 @@ def _apply_orchestrator_effort(
     exec_target = executor_target or target_effort
     window_id = window.id
     inherited_draft = _cancel_stash(boss, window_id)
-    effective_draft = draft or inherited_draft
+    effective_draft = inherited_draft or draft
     now = time.monotonic()
 
     if draft:
@@ -625,7 +678,6 @@ def _apply_orchestrator_effort(
 
     state: dict[str, Any] = {
         "phase": initial_phase,
-        "clear_attempts": 1 if draft else 0,
         "started_at": now,
         "picker_wait_started": picker_wait_started,
         "filter_sent_at": 0.0,
@@ -637,6 +689,7 @@ def _apply_orchestrator_effort(
         "executor_tabs": 0,
         "last_tab_screen": "",
         "left_planner_effort": False,
+        **_init_clear_state(draft, now),
     }
 
     def start_executor_or_commit(w: Any, scr: str, tick_now: float) -> None:
@@ -728,15 +781,15 @@ def _apply_orchestrator_effort(
         phase = state["phase"]
 
         if phase == "clearing":
-            if vis and not cur_text:
+            status = _advance_clearing(w, state, vis, cur_text, cur_lines, tick_now)
+            if status == "cleared":
                 w.write_to_child("/model")
                 w.send_key("enter")
                 state["phase"] = "waiting_picker"
                 state["picker_wait_started"] = tick_now
-            elif vis and state["clear_attempts"] < _MAX_CLEAR_ATTEMPTS:
-                state["clear_attempts"] += 1
-                _clear_prompt(w, cur_text, cur_lines)
-            else:
+            elif status == "failed":
+                if vis and not cur_text and effective_draft:
+                    w.paste_text(effective_draft)
                 _cancel_stash(boss, window_id)
             return
 
@@ -751,6 +804,8 @@ def _apply_orchestrator_effort(
                     state["phase"] = "waiting_filter"
                     state["filter_sent_at"] = tick_now
             elif tick_now - state["picker_wait_started"] >= _MODEL_PICKER_WAIT_S:
+                if vis and not cur_text and effective_draft:
+                    w.paste_text(effective_draft)
                 _cancel_stash(boss, window_id)
             return
 
@@ -1009,7 +1064,7 @@ def _apply_model_selection(
     window_id = window.id
     now = time.monotonic()
     inherited_draft = _cancel_stash(boss, window_id)
-    effective_draft = draft or inherited_draft
+    effective_draft = inherited_draft or draft
 
     if draft:
         _clear_prompt(window, draft, line_count)
@@ -1028,10 +1083,10 @@ def _apply_model_selection(
 
     state: dict[str, Any] = {
         "phase": initial_phase,
-        "clear_attempts": 1 if draft else 0,
         "started_at": now,
         "picker_wait_started": picker_wait_started,
         "filter_sent_at": 0.0,
+        **_init_clear_state(draft, now),
     }
 
     def on_tick(timer_id: int | None) -> None:
@@ -1052,15 +1107,15 @@ def _apply_model_selection(
         phase = state["phase"]
 
         if phase == "clearing":
-            if vis and not cur_text:
+            status = _advance_clearing(w, state, vis, cur_text, cur_lines, tick_now)
+            if status == "cleared":
                 w.write_to_child("/model")
                 w.send_key("enter")
                 state["phase"] = "waiting_picker"
                 state["picker_wait_started"] = tick_now
-            elif vis and state["clear_attempts"] < _MAX_CLEAR_ATTEMPTS:
-                state["clear_attempts"] += 1
-                _clear_prompt(w, cur_text, cur_lines)
-            else:
+            elif status == "failed":
+                if vis and not cur_text and effective_draft:
+                    w.paste_text(effective_draft)
                 _cancel_stash(boss, window_id)
             return
 
@@ -1070,6 +1125,8 @@ def _apply_model_selection(
                 state["phase"] = "waiting_filter"
                 state["filter_sent_at"] = tick_now
             elif tick_now - state["picker_wait_started"] >= _MODEL_PICKER_WAIT_S:
+                if vis and not cur_text and effective_draft:
+                    w.paste_text(effective_draft)
                 _cancel_stash(boss, window_id)
             return
 
@@ -1187,7 +1244,7 @@ def _run_agy_stash(
         return
 
     _clear_prompt(window, draft, line_count)
-    state: dict[str, Any] = {"clear_attempts": 1}
+    state: dict[str, Any] = _init_clear_state(draft, time.monotonic())
 
     def on_tick(timer_id: int | None) -> None:
         w = boss.window_id_map.get(window_id)
@@ -1196,14 +1253,12 @@ def _run_agy_stash(
             return
 
         vis, cur_text, cur_lines = _read_agy_prompt(w)
-        if vis and not cur_text:
+        status = _advance_clearing(w, state, vis, cur_text, cur_lines, time.monotonic())
+        if status == "cleared":
             if to_restore:
                 w.paste_text(to_restore)
             _cancel_clear_timer(boss, window_id)
-        elif vis and state["clear_attempts"] < _MAX_CLEAR_ATTEMPTS:
-            state["clear_attempts"] += 1
-            _clear_prompt(w, cur_text, cur_lines)
-        else:
+        elif status == "failed":
             _cancel_clear_timer(boss, window_id)
 
     timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
