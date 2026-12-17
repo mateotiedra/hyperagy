@@ -1267,5 +1267,248 @@ class TestGenericStatusBadges(unittest.TestCase):
             self.assertTrue((live_agy / "b.json").exists())
 
 
+class _FakeWin:
+    def __init__(self, win_id: int, *, destroyed: bool = False) -> None:
+        self.id = win_id
+        self.destroyed = destroyed
+
+
+class _FakeTab:
+    def __init__(
+        self,
+        tab_id: int,
+        windows: list[_FakeWin],
+        *,
+        active_window: _FakeWin | None = None,
+        name: str = "",
+    ) -> None:
+        self.id = tab_id
+        self.windows = windows
+        self.active_window = active_window if active_window is not None else (windows[0] if windows else None)
+        self.name = name
+        self.set_title_calls: list[str] = []
+
+    def set_title(self, title: str) -> None:
+        self.name = title or ""
+        self.set_title_calls.append(self.name)
+
+
+class TestKittyTabTitleSync(unittest.TestCase):
+    def test_statusline_persists_conversation_title_and_notifies_only_on_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            agy_pid = 9101
+            env = {
+                "KITTY_WINDOW_ID": "21",
+                "KITTY_LISTEN_ON": "unix:/tmp/kitty-9001",
+                "KITTY_PID": "9001",
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(statusline_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(statusline_mod, "find_agy_process", return_value=(agy_pid, 321)),
+                patch.object(statusline_mod, "query_kitty_focused", return_value=True),
+                patch.object(statusline_mod, "is_pid_alive", return_value=True),
+                patch.object(statusline_mod, "read_proc_info", return_value=("agy", "S", 1, 321)),
+                patch.object(statusline_mod, "notify_kitty_title_change", return_value=True) as notify_mock,
+            ):
+                # 1. Initial empty title -> no notification
+                statusline_mod.sync_session_bridge({"agent_state": "idle", "cwd": "/tmp"})
+                notify_mock.assert_not_called()
+                saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["conversationTitle"], "")
+
+                # 2. First real subject (with ANSI + whitespace) -> normalized & notified
+                statusline_mod.sync_session_bridge(
+                    {
+                        "agent_state": "working",
+                        "cwd": "/tmp",
+                        "conversation_title": "\033[31m  Auth\n\tRefactor  \033[0m",
+                    }
+                )
+                notify_mock.assert_called_once_with("unix:/tmp/kitty-9001", 21, "Auth Refactor")
+                saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["conversationTitle"], "Auth Refactor")
+
+                # 3. Unchanged title -> no duplicate notification
+                notify_mock.reset_mock()
+                statusline_mod.sync_session_bridge(
+                    {
+                        "agent_state": "idle",
+                        "cwd": "/tmp",
+                        "conversation_title": "Auth Refactor",
+                    }
+                )
+                notify_mock.assert_not_called()
+
+                # 4. Rename -> notified with new title
+                statusline_mod.sync_session_bridge(
+                    {
+                        "agent_state": "idle",
+                        "cwd": "/tmp",
+                        "conversation_title": "Kitty Tab Fix",
+                    }
+                )
+                notify_mock.assert_called_once_with("unix:/tmp/kitty-9001", 21, "Kitty Tab Fix")
+
+                # 5. Cleared (/clear) -> notified with ""
+                notify_mock.reset_mock()
+                statusline_mod.sync_session_bridge(
+                    {
+                        "agent_state": "idle",
+                        "cwd": "/tmp",
+                        "conversation_title": "",
+                    }
+                )
+                notify_mock.assert_called_once_with("unix:/tmp/kitty-9001", 21, "")
+                saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["conversationTitle"], "")
+
+    def test_hook_preserves_conversation_title_across_events(self) -> None:
+        env = {
+            "KITTY_WINDOW_ID": "4",
+            "KITTY_LISTEN_ON": "unix:/tmp/kitty-10",
+            "KITTY_PID": "10",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            agy_pid = 9102
+            (tmp_dir / f"{agy_pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": agy_pid,
+                        "sessionName": "✦ Keep Title",
+                        "conversationTitle": "Keep Title",
+                        "kittyWindowId": 4,
+                        "kittySocketPath": "unix:/tmp/kitty-10",
+                        "kittyPid": 10,
+                        "state": "idle",
+                        "cwd": "/tmp",
+                        "startTime": 777,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for payload in (
+                {"hookEventName": "PreToolUse", "cwd": "/tmp"},
+                {"hookEventName": "PostToolUse", "cwd": "/tmp"},
+                {"hookEventName": "Stop", "cwd": "/tmp"},
+            ):
+                buf = io.StringIO()
+                with (
+                    patch.dict(os.environ, env, clear=False),
+                    patch.object(hook_mod, "SESSIONS_DIR", tmp_dir),
+                    patch.object(hook_mod, "find_agy_process", return_value=(agy_pid, 777)),
+                    patch.object(hook_mod, "query_kitty_focused", return_value=False),
+                    patch.object(hook_mod, "read_proc_info", return_value=("agy", "S", 1, 777)),
+                    patch.object(hook_mod.sys, "stdin", io.StringIO(json.dumps(payload))),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    hook_mod.main()
+                saved = json.loads((tmp_dir / f"{agy_pid}.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["conversationTitle"], "Keep Title")
+
+    def test_watcher_sync_tab_titles_lifecycle_splits_and_manual_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            kitty_pid = 9200
+
+            def write_session(
+                pid: int,
+                win_id: int,
+                title: str | None,
+                *,
+                updated_at: str = "2026-12-17T16:00:00Z",
+                kpid: int = kitty_pid,
+            ) -> None:
+                rec: dict[str, object] = {
+                    "pid": pid,
+                    "sessionName": f"✦ {title}" if title else "✦ repo",
+                    "kittyWindowId": win_id,
+                    "kittySocketPath": f"unix:/tmp/kitty-{kpid}",
+                    "kittyPid": kpid,
+                    "state": "idle",
+                    "cwd": "/tmp/repo",
+                    "updatedAt": updated_at,
+                    "startTime": 100,
+                }
+                if title is not None:
+                    rec["conversationTitle"] = title
+                (tmp_dir / f"{pid}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+            w_agy_1 = _FakeWin(1)
+            w_zsh_1 = _FakeWin(2)
+            w_agy_2a = _FakeWin(3)
+            w_agy_2b = _FakeWin(4)
+            w_other = _FakeWin(5)
+
+            tab1 = _FakeTab(101, [w_agy_1, w_zsh_1], active_window=w_zsh_1)
+            tab2 = _FakeTab(102, [w_agy_2a, w_agy_2b], active_window=w_agy_2b)
+            tab3 = _FakeTab(103, [w_other])
+            boss = type("Boss", (), {"all_tabs": [tab1, tab2, tab3]})()
+
+            write_session(9201, 1, "Hero Layout", updated_at="2026-12-17T16:00:01Z")
+            write_session(9202, 3, "Older Split", updated_at="2026-12-17T16:00:02Z")
+            write_session(9203, 4, "Active Split", updated_at="2026-12-17T16:00:03Z")
+            # Different kittyPid must be ignored
+            write_session(9204, 5, "Other Kitty", kpid=9999)
+
+            with (
+                patch.object(watcher_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(watcher_mod, "is_pid_alive", return_value=True),
+                patch.object(watcher_mod, "read_proc_info", return_value=("agy", "S", 1, 100)),
+            ):
+                # 1. Sets tab1 (even with zsh split active) and prefers active agy in tab2
+                changed = watcher_mod.sync_tab_titles(boss, kitty_pid)
+                self.assertEqual(changed, 2)
+                self.assertEqual(tab1.name, "Hero Layout")
+                self.assertEqual(tab2.name, "Active Split")
+                self.assertEqual(tab3.name, "")
+
+                # 2. If active agy has empty title, falls back to latest non-empty agy in same tab
+                write_session(9203, 4, "", updated_at="2026-12-17T16:00:04Z")
+                watcher_mod.sync_tab_titles(boss, kitty_pid)
+                self.assertEqual(tab2.name, "Older Split")
+
+                # 3. Manual user rename on tab1 is preserved and never overwritten
+                tab1.set_title("Custom Tab")
+                write_session(9201, 1, "Renamed In Agy", updated_at="2026-12-17T16:00:05Z")
+                watcher_mod.sync_tab_titles(boss, kitty_pid)
+                self.assertEqual(tab1.name, "Custom Tab")
+
+                # 4. Clearing manual rename back to "" resumes auto-titling
+                tab1.set_title("")
+                watcher_mod.sync_tab_titles(boss, kitty_pid)
+                self.assertEqual(tab1.name, "Renamed In Agy")
+
+                # 5. Clearing conversationTitle (/clear) resets tab title back to ""
+                write_session(9201, 1, "", updated_at="2026-12-17T16:00:06Z")
+                watcher_mod.sync_tab_titles(boss, kitty_pid)
+                self.assertEqual(tab1.name, "")
+
+                # 6. Closing tab2 prunes its entry from _hyperagy_auto_tab_title_by_tab
+                boss.all_tabs = [tab1, tab3]
+                watcher_mod.sync_tab_titles(boss, kitty_pid)
+                self.assertNotIn(102, boss._hyperagy_auto_tab_title_by_tab)
+
+    def test_watcher_user_var_and_title_change_hooks(self) -> None:
+        boss = type("Boss", (), {"all_tabs": []})()
+        with (
+            patch.object(watcher_mod, "sync_tab_titles") as sync_mock,
+            patch.object(watcher_mod, "reap_stale_sessions") as reap_mock,
+            patch.object(watcher_mod.os, "getpid", return_value=4444),
+        ):
+            watcher_mod.on_set_user_var(boss, None, {"key": "other_var", "value": "x"})
+            sync_mock.assert_not_called()
+
+            watcher_mod.on_set_user_var(boss, None, {"key": "hyperagy_title", "value": "Topic"})
+            sync_mock.assert_called_once_with(boss, 4444)
+
+            sync_mock.reset_mock()
+            watcher_mod.on_title_change(boss, None, {"title": "zsh", "from_child": True})
+            reap_mock.assert_called_once_with()
+            sync_mock.assert_called_once_with(boss, 4444)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -222,6 +222,43 @@ def capture_kitty_env() -> tuple[int, str, int] | None:
         return None
 
 
+def _normalize_title(raw: Any) -> str:
+    """Strip ANSI/control sequences and collapse whitespace for safe tab title syncing."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = ANSI_RE.sub("", raw)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = _CONTROL_CHAR_RE.sub("", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def notify_kitty_title_change(socket_path: str, window_id: int, title: str) -> bool:
+    """Notify the Kitty watcher via a window user var when conversationTitle changes."""
+    if socket_path.startswith("unix:") and not os.path.exists(socket_path[5:]):
+        return False
+    var_arg = f"hyperagy_title={title}" if title else "hyperagy_title"
+    try:
+        proc = subprocess.run(
+            [
+                "kitty",
+                "@",
+                "--to",
+                socket_path,
+                "set-user-vars",
+                "--match",
+                f"id:{window_id}",
+                "--",
+                var_arg,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=0.4,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def query_kitty_focused(socket_path: str, window_id: int) -> bool | None:
     try:
         proc = subprocess.run(
@@ -289,6 +326,8 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
     if agy_proc is not None:
         agy_pid, agy_start = agy_proc
         state_path = SESSIONS_DIR / f"{agy_pid}.json"
+        title = _normalize_title(payload.get("conversation_title"))
+        title_changed = False
 
         try:
             with lock_session_file(agy_pid):
@@ -302,6 +341,8 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
                 prev_state = prev.get("state", "idle")
                 prev_waiting_since = prev.get("waitingSince")
                 prev_wait_reason = prev.get("agyWaitReason")
+                prev_title = _normalize_title(prev.get("conversationTitle"))
+                title_changed = title != prev_title
 
                 agent_state = str(payload.get("agent_state") or "idle")
                 tool_confirm = bool(payload.get("tool_confirmation_pending"))
@@ -367,7 +408,6 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
                     or prev.get("cwd")
                     or os.getcwd()
                 )
-                title = (payload.get("conversation_title") or "").strip()
                 if title:
                     session_name = f"✦ {title}"
                 else:
@@ -389,6 +429,7 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
                 record: dict[str, Any] = {
                     "pid": agy_pid,
                     "sessionName": session_name,
+                    "conversationTitle": title,
                     "kittyWindowId": win_id,
                     "kittySocketPath": sock,
                     "kittyPid": kpid,
@@ -408,7 +449,10 @@ def sync_session_bridge(payload: dict[str, Any]) -> tuple[int, int, int] | None:
 
                 write_json_atomic(state_path, record)
         except Exception:
-            pass
+            title_changed = False
+
+        if title_changed:
+            notify_kitty_title_change(sock, win_id, title)
 
     # Count all live sessions (omp + agy) and clean stale files
     waiting = 0

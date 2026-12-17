@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 from typing import Any, Iterator
 
@@ -29,6 +30,7 @@ BADGES_DIR = Path(
 )
 _REAP_INTERVAL_S = 2.0
 _CLOSE_RECHECK_DELAY_S = 0.5
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def read_proc_info(pid: int) -> tuple[str, str, int, int] | None:
@@ -410,12 +412,127 @@ def _refresh_active_window_if_focused(boss: Any, kitty_pid: int, *, force: bool 
         maybe_refresh_window_statusline(boss, kitty_pid, active.id, force=force)
 
 
+def _normalize_title(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = _CONTROL_CHAR_RE.sub(" ", raw)
+    return " ".join(cleaned.split()).strip()
+
+
+def collect_agy_tab_titles(
+    kitty_pid: int,
+    sessions_dir: Path | None = None,
+) -> dict[int, tuple[str, str]]:
+    """Return {kittyWindowId: (updatedAt, conversationTitle)} for live agy sessions in this Kitty."""
+    base_dir = sessions_dir or SESSIONS_DIR
+    if not base_dir.exists():
+        return {}
+    titles: dict[int, tuple[str, str]] = {}
+    for p in base_dir.glob("*.json"):
+        parsed = _parse_valid_session(p)
+        if parsed is None:
+            continue
+        pid, data = parsed
+        if data.get("kittyPid") != kitty_pid:
+            continue
+        win_id = data.get("kittyWindowId")
+        if not isinstance(win_id, int) or isinstance(win_id, bool):
+            continue
+        info = read_proc_info(pid)
+        if info is None or info[0] != "agy" or info[1] in ("Z", "X"):
+            continue
+        raw_title = data.get("conversationTitle")
+        title = _normalize_title(raw_title) if isinstance(raw_title, str) else ""
+        updated_at = str(data.get("updatedAt") or "")
+        prev = titles.get(win_id)
+        if prev is None or updated_at >= prev[0]:
+            titles[win_id] = (updated_at, title)
+    return titles
+
+
+def _resolve_tab_agy_title(tab: Any, window_titles: dict[int, tuple[str, str]]) -> str:
+    active = getattr(tab, "active_window", None)
+    if active is not None and not getattr(active, "destroyed", False):
+        active_id = getattr(active, "id", None)
+        if isinstance(active_id, int) and active_id in window_titles:
+            title = window_titles[active_id][1]
+            if title:
+                return title
+
+    candidates: list[tuple[str, int, str]] = []
+    for win in getattr(tab, "windows", ()) or ():
+        if getattr(win, "destroyed", False):
+            continue
+        win_id = getattr(win, "id", None)
+        if not isinstance(win_id, int) or win_id not in window_titles:
+            continue
+        updated_at, title = window_titles[win_id]
+        if title:
+            candidates.append((updated_at, win_id, title))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[-1][2]
+
+
+def sync_tab_titles(
+    boss: Any,
+    kitty_pid: int,
+    sessions_dir: Path | None = None,
+) -> int:
+    """Sync Kitty tab titles to the active agy conversation subject while preserving manual renames."""
+    if boss is None:
+        return 0
+    tabs = list(getattr(boss, "all_tabs", ()) or ())
+    if not tabs:
+        return 0
+
+    auto_titles = getattr(boss, "_hyperagy_auto_tab_title_by_tab", None)
+    if not isinstance(auto_titles, dict):
+        auto_titles = {}
+        boss._hyperagy_auto_tab_title_by_tab = auto_titles
+
+    window_titles = collect_agy_tab_titles(kitty_pid, sessions_dir)
+    live_tab_ids: set[int] = set()
+    updated = 0
+
+    for tab in tabs:
+        tab_id = getattr(tab, "id", None)
+        if not isinstance(tab_id, int) or isinstance(tab_id, bool):
+            continue
+        live_tab_ids.add(tab_id)
+        desired = _resolve_tab_agy_title(tab, window_titles)
+        current_name = str(getattr(tab, "name", "") or "")
+        last_auto = auto_titles.get(tab_id)
+
+        if current_name and current_name != last_auto:
+            auto_titles.pop(tab_id, None)
+            continue
+
+        if desired:
+            if current_name != desired:
+                tab.set_title(desired)
+                updated += 1
+            auto_titles[tab_id] = desired
+        elif last_auto is not None:
+            if current_name == last_auto:
+                tab.set_title("")
+                updated += 1
+            auto_titles.pop(tab_id, None)
+
+    for stale_id in [tid for tid in auto_titles if tid not in live_tab_ids]:
+        auto_titles.pop(stale_id, None)
+
+    return updated
+
+
 def on_focus_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
     try:
         if data.get("focused") is True:
             kitty_pid = os.getpid()
             acknowledge_window_completion(kitty_pid, window.id)
             reap_stale_sessions()
+            sync_tab_titles(boss, kitty_pid)
             maybe_refresh_window_statusline(boss, kitty_pid, window.id, force=True)
     except Exception:
         pass
@@ -431,12 +548,14 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
                 sig_map.pop(win_id, None)
         cleanup_closed_window(kitty_pid, win_id)
         reap_stale_badges()
+        sync_tab_titles(boss, kitty_pid)
         _refresh_active_window_if_focused(boss, kitty_pid, force=False)
         if add_timer is not None:
             def _recheck(_timer_id: int | None = None) -> None:
                 try:
                     cleanup_closed_window(kitty_pid, win_id)
                     reap_stale_badges()
+                    sync_tab_titles(boss, kitty_pid)
                     _refresh_active_window_if_focused(boss, kitty_pid, force=False)
                 except Exception:
                     pass
@@ -446,8 +565,25 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
         pass
 
 
+def on_set_user_var(boss: Any, window: Any, data: dict[str, Any]) -> None:
+    try:
+        if data.get("key") == "hyperagy_title":
+            sync_tab_titles(boss, os.getpid())
+    except Exception:
+        pass
+
+
+def on_title_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
+    try:
+        reap_stale_sessions()
+        sync_tab_titles(boss, os.getpid())
+    except Exception:
+        pass
+
+
 def on_load(boss: Any, data: dict[str, Any]) -> None:
     try:
+        sync_tab_titles(boss, os.getpid())
         if getattr(boss, "_hyperagy_bridge_timer_armed", False) or add_timer is None:
             return
         boss._hyperagy_bridge_timer_armed = True
@@ -456,13 +592,14 @@ def on_load(boss: Any, data: dict[str, Any]) -> None:
             try:
                 reap_stale_sessions()
                 reap_stale_badges()
+                kitty_pid = os.getpid()
+                sync_tab_titles(boss, kitty_pid)
                 active = getattr(boss, "active_window", None)
                 if (
                     active is not None
                     and not getattr(active, "destroyed", False)
                     and getattr(active, "is_focused", False) is True
                 ):
-                    kitty_pid = os.getpid()
                     acked = acknowledge_window_completion(kitty_pid, active.id)
                     maybe_refresh_window_statusline(boss, kitty_pid, active.id, force=(acked > 0))
             except Exception:

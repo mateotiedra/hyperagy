@@ -35,6 +35,7 @@
 - **Instant `plan` mode toggle** — Press `Ctrl+Shift+P` to jump straight into `[plan]` mode without losing your draft; press `Ctrl+Shift+P` again to return to your previous mode.
 - **Dark-Sakura 2-line status bar** — Full-width dynamic context bar (color-coded by usage), mode badge, active model & thinking level (including Orchestrator Planner/Executor effort), git status (`+staged ?untracked`), active subagent count, and live cross-window session counters.
 - **Live session switcher** — Press `Ctrl+Space` from anywhere in Kitty to jump straight to any active `agy` (or `omp`) session, sorted by `waiting → working → idle`.
+- **Automatic Kitty tab titles** — Kitty tabs automatically track the active `agy` conversation subject while preserving manual tab renames.
 - **Parallel Git worktree launcher** — Press `Alt+W` in `agy` to open a Kitty overlay listing sibling Git worktrees with live `agy`/`omp` occupancy indicators, synchronize `main` with `origin/main`, create a new branch, and launch `agy` in a new Kitty tab (or switch the current worktree in place).
 - **Zero interference outside `agy`** — Every shortcut checks the foreground process and passes the original key through untouched in `zsh`, `vim`, `tmux`, or when an `agy` overlay is already open.
 
@@ -164,8 +165,9 @@ All active `agy` and `omp` sessions share a lightweight file-based protocol at `
   - `session-bridge-hook.py` hooks `PreToolUse` / `PostToolUse` (`ask_question`) and `Stop` so unanswered prompts stay marked `waiting` even when focused.
 - **`omp` extension (`omp/extensions/session-bridge/`)**:
   - Exposes `/sheesh` (interactive session picker), `/waiting-refresh`, `Ctrl+Space` inside `omp`, and a live right-aligned `belowEditor` widget matching `agy`'s counter.
-- **Kitty overlay switcher (`kitty/session-bridge-switcher.py`)**:
-  - Mapped globally to `Ctrl+Space` in `hyperagy.conf`, launching an `fzf` overlay sorted by `waiting → working → idle` that focuses the target Kitty window across tabs and OS windows.
+- **Kitty overlay switcher (`kitty/session-bridge-switcher.py`) & watcher (`kitty/session_bridge_watcher.py`)**:
+  - `session-bridge-switcher.py` is mapped globally to `Ctrl+Space` in `hyperagy.conf`, launching an `fzf` overlay sorted by `waiting → working → idle` that focuses the target Kitty window across tabs and OS windows.
+  - `session_bridge_watcher.py` acknowledges completion waits on focus, cleans up closed/stale sessions and badges, and automatically syncs Kitty tab titles to the active `agy` conversation subject (preserving manual renames).
 
 ---
 

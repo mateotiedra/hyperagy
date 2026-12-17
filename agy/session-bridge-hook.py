@@ -287,6 +287,9 @@ def main() -> None:
             }
             if root_conv_id:
                 record["agyConversationId"] = root_conv_id
+            prev_title = prev.get("conversationTitle")
+            if isinstance(prev_title, str):
+                record["conversationTitle"] = prev_title
             if agy_start is not None:
                 record["startTime"] = agy_start
             if new_state == "waiting" and waiting_since:
