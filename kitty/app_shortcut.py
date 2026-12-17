@@ -30,7 +30,7 @@ Arguments:
 Examples:
     map ctrl+m       kitten app_shortcut.py agy ctrl+m       stash-cmd /model
     map ctrl+shift+p kitten app_shortcut.py agy ctrl+shift+p agy-mode plan
-    map ctrl+p       kitten app_shortcut.py agy ctrl+p       agy-cycle-model Gemini 4 Neon|Gemini 4 Carbon|Gemini 4 Hydrogen|Orchestrator
+    map ctrl+p       kitten app_shortcut.py agy ctrl+p       agy-cycle-model Gemini 4 Neon|Gemini 4 Hydrogen|Orchestrator
     map shift+tab    kitten app_shortcut.py agy shift+tab    agy-cycle-effort
     map alt+x        kitten app_shortcut.py agy alt+x        agy-stash
     map alt+w        kitten app_shortcut.py agy alt+w        agy-worktree
@@ -61,7 +61,6 @@ _EFFORT_OPTIMISTIC_TTL_S = 2.0
 
 _DEFAULT_MODEL_CYCLE = (
     "Gemini 4 Neon",
-    "Gemini 4 Carbon",
     "Gemini 4 Hydrogen",
     "Orchestrator",
 )

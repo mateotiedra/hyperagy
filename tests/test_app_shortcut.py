@@ -346,9 +346,10 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         )
 
     def test_model_cycling(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator"]
-        self.assertEqual(app_shortcut._next_model("Gemini 4 Neon", models), "Gemini 4 Carbon")
-        self.assertEqual(app_shortcut._next_model("Gemini 4 Carbon", models), "Gemini 4 Hydrogen")
+        models = ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Orchestrator"]
+        self.assertEqual(list(app_shortcut._DEFAULT_MODEL_CYCLE), models)
+        self.assertEqual(model_overlay._DEFAULT_MODELS, models)
+        self.assertEqual(app_shortcut._next_model("Gemini 4 Neon", models), "Gemini 4 Hydrogen")
         self.assertEqual(app_shortcut._next_model("Gemini 4 Hydrogen", models), "Orchestrator")
         self.assertEqual(app_shortcut._next_model("Orchestrator", models), "Gemini 4 Neon")
         self.assertEqual(app_shortcut._next_model("Orchestrator (Neon)", models), "Gemini 4 Neon")
@@ -501,7 +502,7 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             "──────────────────────────────────────────────────────────────────────────────────────\n"
             "[default]  ─7%──────────────────────|──────────────────────1M─  Gemini 4 Neon (medium)\n"
         )
-        models = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator"]
+        models = ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Orchestrator"]
 
         fast_data_types = types.ModuleType("kitty.fast_data_types")
         fast_data_types.add_timer = lambda *_args, **_kwargs: 1
@@ -518,11 +519,11 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
             patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
         ):
-            # 1st press on Gemini 4 Neon -> opens overlay preselecting Gemini 4 Carbon (index 1)
+            # 1st press on Gemini 4 Neon -> opens overlay preselecting Gemini 4 Hydrogen (index 1)
             app_shortcut._run_agy_cycle_model(boss, win, {"agy"}, "ctrl+p", models)
             self.assertEqual(
                 boss.calls,
-                [("model_overlay.py", ["Gemini 4 Neon|Gemini 4 Carbon|Gemini 4 Hydrogen|Orchestrator", "1"])],
+                [("model_overlay.py", ["Gemini 4 Neon|Gemini 4 Hydrogen|Orchestrator", "1"])],
             )
 
             # Pressing Ctrl+P while overlay is open forwards ctrl+p to overlay
@@ -983,21 +984,21 @@ class TestEffortOverlayRendering(unittest.TestCase):
 
 class TestModelOverlayRendering(unittest.TestCase):
     def test_full_line_and_ansi_stripping(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator"]
+        models = ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Orchestrator"]
         plain = model_overlay.render_model_line(models, 1, ansi=False)
         self.assertEqual(
             plain,
-            "Model    ○ Gemini 4 Neon   ◉ Gemini 4 Carbon   ○ Gemini 4 Hydrogen   ○ Orchestrator",
+            "Model    ○ Gemini 4 Neon   ◉ Gemini 4 Hydrogen   ○ Orchestrator",
         )
         styled = model_overlay.render_model_line(models, 1, ansi=True)
         self.assertIn("\033[", styled)
         self.assertEqual(statusline.ANSI_RE.sub("", styled), plain)
 
     def test_compact_fallback_when_narrow(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator"]
-        plain = model_overlay.render_model_line(models, 2, ansi=False, max_cols=40)
-        self.assertEqual(plain, "Model    ◂  ◉ Gemini 4 Hydrogen  ▸  (3/4)")
-        styled = model_overlay.render_model_line(models, 2, ansi=True, max_cols=40)
+        models = ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Orchestrator"]
+        plain = model_overlay.render_model_line(models, 1, ansi=False, max_cols=40)
+        self.assertEqual(plain, "Model    ◂  ◉ Gemini 4 Hydrogen  ▸  (2/3)")
+        styled = model_overlay.render_model_line(models, 1, ansi=True, max_cols=40)
         self.assertIn("\033[", styled)
         self.assertEqual(statusline.ANSI_RE.sub("", styled), plain)
 
