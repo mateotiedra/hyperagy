@@ -120,6 +120,71 @@ class TestAgyPromptParsing(unittest.TestCase):
         )
         self.assertEqual(app_shortcut._parse_agy_prompt(screen), (False, "", 0))
 
+    def test_prompt_with_background_task_banner_below(self) -> None:
+        screen = (
+            "     ● Verify typecheck and live screenshots\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "  ● [11:35:05] pnpm dev --port 3000 running\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─51%───────────────────|───────────────────1M─  Gemini 4 Neon (high)\n"
+            "✦ Effet De Scroll Et Design > 📁 …/website-1 ⎇ website-fresh ?3                  2/3\n"
+        )
+        self.assertEqual(app_shortcut._parse_agy_prompt(screen), (True, "", 1))
+        self.assertEqual(
+            app_shortcut._parse_agy_status(screen),
+            {"mode": "accept-edits", "model": "Gemini 4 Neon", "effort": "high"},
+        )
+
+    def test_multiline_draft_with_multiple_background_tasks_below(self) -> None:
+        screen = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "> first line of draft\n"
+            "  second line of draft\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "  ● [11:35:05] pnpm dev --port 3000 running\n"
+            "  ● [11:36:10] vitest watch running\n"
+            "  ● [11:37:00] tsc --watch running\n"
+            "  ● [11:38:15] docker compose logs -f\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─51%───────────────────|───────────────────1M─  Gemini 4 Neon (high)\n"
+            "✦ Effet De Scroll Et Design > 📁 …/website-1 ⎇ website-fresh ?3                  2/3\n"
+        )
+        self.assertEqual(
+            app_shortcut._parse_agy_prompt(screen),
+            (True, "first line of draft\nsecond line of draft", 2),
+        )
+
+    def test_boxed_overlay_below_prompt_returns_not_visible(self) -> None:
+        overlay_with_markers = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "Switch Model\n"
+            "  Gemini 4 Neon\n"
+            "  esc Go Back\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─20%────────────────|────────────────1M─  Gemini 4 Neon (high)\n"
+        )
+        self.assertEqual(app_shortcut._parse_agy_prompt(overlay_with_markers), (False, "", 0))
+
+        oversized_boxed_block = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "  line 1\n"
+            "  line 2\n"
+            "  line 3\n"
+            "  line 4\n"
+            "  line 5\n"
+            "  line 6\n"
+            "  line 7\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─20%────────────────|────────────────1M─  Gemini 4 Neon (high)\n"
+        )
+        self.assertEqual(app_shortcut._parse_agy_prompt(oversized_boxed_block), (False, "", 0))
+
     def test_bottom_docked_model_picker_returns_not_visible(self) -> None:
         screen = (
             "──────────────────────────────────────────────────────────────────────────────────────\n"
@@ -137,6 +202,71 @@ class TestAgyPromptParsing(unittest.TestCase):
             "[accept-edits]  ─20%────────────────|────────────────1M─  Orchestrator (Neon) (high)\n"
         )
         self.assertEqual(app_shortcut._parse_agy_prompt(screen), (False, "", 0))
+
+    def test_prompt_with_background_task_banner_below(self) -> None:
+        screen = (
+            "     ● Verify typecheck and live screenshots\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "  ● [11:35:05] pnpm dev --port 3000 running\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─51%───────────────────|───────────────────1M─  Gemini 4 Neon (high)\n"
+            "✦ Effet De Scroll Et Design > 📁 …/website-1 ⎇ website-fresh ?3                  2/3\n"
+        )
+        self.assertEqual(app_shortcut._parse_agy_prompt(screen), (True, "", 1))
+        self.assertEqual(
+            app_shortcut._parse_agy_status(screen),
+            {"mode": "accept-edits", "model": "Gemini 4 Neon", "effort": "high"},
+        )
+
+    def test_multiline_draft_with_multiple_background_tasks_below(self) -> None:
+        screen = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "> first line of draft\n"
+            "  second line of draft\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "  ● [11:35:05] pnpm dev --port 3000 running\n"
+            "  ● [11:36:10] vitest watch running\n"
+            "  ● [11:37:00] tsc --watch running\n"
+            "  ● [11:38:15] docker compose logs -f\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─51%───────────────────|───────────────────1M─  Gemini 4 Neon (high)\n"
+            "✦ Effet De Scroll Et Design > 📁 …/website-1 ⎇ website-fresh ?3                  2/3\n"
+        )
+        self.assertEqual(
+            app_shortcut._parse_agy_prompt(screen),
+            (True, "first line of draft\nsecond line of draft", 2),
+        )
+
+    def test_boxed_overlay_below_prompt_returns_not_visible(self) -> None:
+        overlay_with_markers = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "Switch Model\n"
+            "  Gemini 4 Neon\n"
+            "  esc Go Back\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─20%────────────────|────────────────1M─  Gemini 4 Neon (high)\n"
+        )
+        self.assertEqual(app_shortcut._parse_agy_prompt(overlay_with_markers), (False, "", 0))
+
+        oversized_boxed_block = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "  line 1\n"
+            "  line 2\n"
+            "  line 3\n"
+            "  line 4\n"
+            "  line 5\n"
+            "  line 6\n"
+            "  line 7\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─20%────────────────|────────────────1M─  Gemini 4 Neon (high)\n"
+        )
+        self.assertEqual(app_shortcut._parse_agy_prompt(oversized_boxed_block), (False, "", 0))
 
 
 class TestAgyStatusAndEffort(unittest.TestCase):
@@ -163,6 +293,21 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         self.assertEqual(
             app_shortcut._parse_agy_status(screen),
             {"mode": "plan", "model": "Gemini 4 Neon", "effort": "medium"},
+        )
+
+    def test_status_parsing_ignores_background_task_banner_text(self) -> None:
+        screen = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "  ● [11:35:05] [plan] fake-model (low) running\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[accept-edits]  ─51%───────────────────|───────────────────1M─  Gemini 4 Neon (high)\n"
+            "✦ Effet De Scroll Et Design > 📁 …/website-1 ⎇ website-fresh ?3                  2/3\n"
+        )
+        self.assertEqual(
+            app_shortcut._parse_agy_status(screen),
+            {"mode": "accept-edits", "model": "Gemini 4 Neon", "effort": "high"},
         )
 
     def test_effort_cycling_4_tiers(self) -> None:

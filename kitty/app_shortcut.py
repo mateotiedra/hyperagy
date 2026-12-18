@@ -126,12 +126,22 @@ def _matches_foreground_app(window: Any, apps: set[str]) -> bool:
     return False
 
 
+_MAX_BELOW_PROMPT_BOXES = 3
+
+
 def _is_top_divider(line: str) -> bool:
     return len(line) >= 10 and set(line) == {"─"}
 
 
 def _is_bottom_divider(line: str) -> bool:
     return len(line) >= 10 and line.startswith("────") and line.endswith("──")
+
+
+def _last_bottom_divider_index(lines: list[str]) -> int:
+    for idx in range(len(lines) - 1, -1, -1):
+        if _is_bottom_divider(lines[idx]):
+            return idx
+    return -1
 
 
 def _find_prompt_bounds(lines: list[str]) -> tuple[int, int]:
@@ -151,22 +161,40 @@ def _find_prompt_bounds(lines: list[str]) -> tuple[int, int]:
     if bottom_idx < 2:
         return -1, -1
 
-    top_idx = -1
-    for i in range(bottom_idx - 1, max(-1, bottom_idx - 30), -1):
-        if _is_top_divider(lines[i].rstrip()):
-            top_idx = i
-            break
-    if top_idx < 0 or bottom_idx - top_idx < 2:
-        return -1, -1
+    candidate_bottom = bottom_idx
+    for _ in range(_MAX_BELOW_PROMPT_BOXES + 1):
+        top_idx = -1
+        for i in range(candidate_bottom - 1, max(-1, candidate_bottom - 30), -1):
+            if _is_top_divider(lines[i].rstrip()):
+                top_idx = i
+                break
+        if top_idx < 0 or candidate_bottom - top_idx < 2:
+            return -1, -1
 
-    return top_idx, bottom_idx
+        box_lines = lines[top_idx + 1 : candidate_bottom]
+        if box_lines[0].rstrip().startswith(">"):
+            return top_idx, candidate_bottom
+
+        if any(marker in ln for ln in box_lines for marker in _OVERLAY_MARKERS):
+            return -1, -1
+
+        if top_idx < 2 or top_idx < search_floor:
+            return -1, -1
+        candidate_bottom = top_idx
+
+    return -1, -1
 
 
 def _has_bottom_overlay(lines: list[str], bottom_idx: int) -> bool:
-    below = [ln.strip() for ln in lines[bottom_idx + 1 :] if ln.strip()]
-    if len(below) > 5:
+    below = [ln.rstrip() for ln in lines[bottom_idx + 1 :] if ln.strip()]
+    if any(marker in ln for ln in below for marker in _OVERLAY_MARKERS):
         return True
-    return any(marker in ln for ln in below for marker in _OVERLAY_MARKERS)
+    last_div = _last_bottom_divider_index(below)
+    if last_div >= 0:
+        banner_lines = [ln for ln in below[:last_div] if not _is_top_divider(ln)]
+        status_lines = below[last_div + 1 :]
+        return len(banner_lines) > 6 or len(status_lines) > 5
+    return len(below) > 5
 
 
 def _parse_agy_prompt(
@@ -222,7 +250,13 @@ def _parse_agy_status(screen_text: str) -> dict[str, str]:
     if top_idx < 0:
         return {}
 
-    status_lines = [ln.rstrip() for ln in lines[bottom_idx + 1 :] if ln.strip()]
+    raw_below = [ln.rstrip() for ln in lines[bottom_idx + 1 :] if ln.strip()]
+    last_div = _last_bottom_divider_index(raw_below)
+    status_lines = (
+        raw_below[last_div + 1 :]
+        if (last_div >= 0 and last_div + 1 < len(raw_below))
+        else raw_below
+    )
     info: dict[str, str] = {}
 
     for ln in status_lines:
