@@ -82,6 +82,7 @@ _EXECUTOR_FOCUSED_EFFORT_RE = re.compile(
     r"Executor\b(?:(?!\bKeyboard:).)*?\bEffort\b(?:(?!\bKeyboard:).)*?\[(none|minimal|low|medium|high|xhigh|max)\]",
     re.I | re.S,
 )
+_ORCH_EFFORT_PICKER_RE = re.compile(r"\bPlanner\b.*?\bEffort\b", re.I | re.S)
 _EFFORT_PAREN_RE = re.compile(r"\((none|minimal|low|medium|high|xhigh|max)\)\s*$", re.I)
 _EFFORT_SUFFIX_RE = re.compile(r"-(none|minimal|low|medium|high|xhigh|max)$", re.I)
 _OVERLAY_MARKERS = (
@@ -354,6 +355,10 @@ def _parse_focused_planner_effort(screen_text: str) -> str | None:
 def _parse_focused_executor_effort(screen_text: str) -> str | None:
     m = _EXECUTOR_FOCUSED_EFFORT_RE.search(screen_text)
     return m.group(1).lower() if m else None
+
+
+def _has_orchestrator_effort_picker(screen_text: str) -> bool:
+    return bool(_ORCH_EFFORT_PICKER_RE.search(screen_text))
 
 
 def _effort_step_direction(current_effort: str, target_effort: str) -> str | None:
@@ -681,7 +686,9 @@ def _apply_orchestrator_effort(
         "started_at": now,
         "picker_wait_started": picker_wait_started,
         "filter_sent_at": 0.0,
+        "focus_wait_started": 0.0,
         "focus_sent_at": 0.0,
+        "focus_retries": 0,
         "step_sent_at": 0.0,
         "last_effort": "",
         "steps": 0,
@@ -794,26 +801,42 @@ def _apply_orchestrator_effort(
             return
 
         if phase == "waiting_picker":
-            if not vis and "Search:" in scr:
-                if "Planner" in scr:
+            picker_open = not vis and (
+                "Search:" in scr or _has_orchestrator_effort_picker(scr)
+            )
+            if picker_open:
+                if _has_orchestrator_effort_picker(scr):
                     w.send_key("tab")
                     state["phase"] = "waiting_focus"
+                    state["focus_wait_started"] = tick_now
                     state["focus_sent_at"] = tick_now
+                    state["focus_retries"] = 0
+                elif "Planner" in scr:
+                    # Preliminary loading frame (e.g. `Planner [Neon] Carbon`) before Effort UI mounts.
+                    if tick_now - state["picker_wait_started"] >= _MODEL_PICKER_WAIT_S:
+                        w.send_key("escape")
+                        state["phase"] = "waiting_return"
                 else:
                     w.write_to_child("Orchestrator")
                     state["phase"] = "waiting_filter"
                     state["filter_sent_at"] = tick_now
             elif tick_now - state["picker_wait_started"] >= _MODEL_PICKER_WAIT_S:
-                if vis and not cur_text and effective_draft:
-                    w.paste_text(effective_draft)
-                _cancel_stash(boss, window_id)
+                if not vis:
+                    w.send_key("escape")
+                    state["phase"] = "waiting_return"
+                else:
+                    if not cur_text and effective_draft:
+                        w.paste_text(effective_draft)
+                    _cancel_stash(boss, window_id)
             return
 
         if phase == "waiting_filter":
-            if "Planner" in scr and orch_row_re.search(scr):
+            if _has_orchestrator_effort_picker(scr) and orch_row_re.search(scr):
                 w.send_key("tab")
                 state["phase"] = "waiting_focus"
+                state["focus_wait_started"] = tick_now
                 state["focus_sent_at"] = tick_now
+                state["focus_retries"] = 0
             elif tick_now - state["filter_sent_at"] >= _MODEL_FILTER_WAIT_S:
                 w.send_key("escape")
                 state["phase"] = "waiting_return"
@@ -834,9 +857,17 @@ def _apply_orchestrator_effort(
                 )
                 return
 
-            if tick_now - state["focus_sent_at"] >= _MODEL_FILTER_WAIT_S:
+            if tick_now - state["focus_wait_started"] >= _MODEL_FILTER_WAIT_S:
                 w.send_key("escape")
                 state["phase"] = "waiting_return"
+            elif (
+                tick_now - state["focus_sent_at"] >= _ORCH_STEP_WAIT_S
+                and state["focus_retries"] < 2
+                and _has_orchestrator_effort_picker(scr)
+            ):
+                w.send_key("tab")
+                state["focus_retries"] += 1
+                state["focus_sent_at"] = tick_now
             return
 
         if phase == "stepping":
@@ -936,6 +967,7 @@ def _run_agy_cycle_effort(
     ttl = _MODEL_OPTIMISTIC_TTL_S if is_orch else _EFFORT_OPTIMISTIC_TTL_S
     current_effort = ""
     current_executor_effort = ""
+    used_optimistic_cache = False
     if cached is not None:
         if len(cached) == 4:
             cached_model, cached_effort, cached_exec_effort, cached_at = cached
@@ -945,6 +977,7 @@ def _run_agy_cycle_effort(
         if cached_model == model_name and now - cached_at <= ttl:
             current_effort = cached_effort
             current_executor_effort = cached_exec_effort
+            used_optimistic_cache = True
     if not current_effort:
         current_effort = (
             (screen_effort or _read_orchestrator_effort(model_name))
@@ -985,7 +1018,8 @@ def _run_agy_cycle_effort(
                 else chosen
             )
             if (
-                planner_target == current_effort
+                used_optimistic_cache
+                and planner_target == current_effort
                 and executor_target == current_executor_effort
             ):
                 return

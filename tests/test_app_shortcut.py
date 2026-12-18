@@ -841,6 +841,381 @@ class TestAgyStatusAndEffort(unittest.TestCase):
                     boss2, win2, {"agy"}, "shift+tab", "xhigh", executor_target="high"
                 )
 
+    def test_apply_orchestrator_effort_waits_past_preliminary_loading_frame(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 101
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[str] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, text: str) -> None:
+                self.written.append(text)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        prompt_empty = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+        )
+        loading_frame = (
+            "Switch Model\n"
+            "  Search:\n"
+            "> Orchestrator      (current)\n"
+            "  Planner    [Neon]    Carbon\n"
+            "Keyboard: ↑/↓ Navigate  ←/→/tab Planner  enter Select  esc Go Back\n"
+        )
+        picker_orch = (
+            "Switch Model\n"
+            "  Search:\n"
+            "> Orchestrator      (current)\n"
+            "▸ Planner   ◂ [Gemini 4 Neon] ▸      1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Planner  tab Next Field  enter Select  esc Go Back\n"
+        )
+        planner_effort_high = (
+            "Switch Model\n"
+            "▸ Planner      Gemini 4 Neon         1 of 3    Effort  ◂ ●━━━●━━━◉───○ ▸ [high]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+        )
+        planner_effort_medium = (
+            "Switch Model\n"
+            "▸ Planner      Gemini 4 Neon         1 of 3    Effort  ◂ ●━━━◉───○───○ ▸ [medium]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+        )
+        executor_model_focused = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3    Effort    ●━━━◉───○───○    medium\n"
+            "▸ Executor  ◂ [Gemini 4 Hydrogen] ▸  1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+        )
+        executor_effort_high = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3    Effort    ●━━━◉───○───○    medium\n"
+            "▸ Executor     Gemini 4 Hydrogen     1 of 3    Effort  ◂ ●━━━●━━━◉───○ ▸ [high]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+        executor_effort_medium = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3    Effort    ●━━━◉───○───○    medium\n"
+            "▸ Executor     Gemini 4 Hydrogen     1 of 3    Effort  ◂ ●━━━◉───○───○ ▸ [medium]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+
+        timers: list[object] = []
+
+        def fake_add_timer(cb, *_args, **_kwargs):
+            timers.append(cb)
+            return len(timers)
+
+        fast_data_types = types.ModuleType("kitty.fast_data_types")
+        fast_data_types.add_timer = fake_add_timer
+        fast_data_types.remove_timer = lambda *_args, **_kwargs: None
+        kitty_pkg = types.ModuleType("kitty")
+        kitty_pkg.fast_data_types = fast_data_types
+
+        with (
+            patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+        ):
+            boss = DummyBoss()
+            win = DummyWindow(
+                [
+                    prompt_empty,
+                    loading_frame,
+                    loading_frame,
+                    picker_orch,
+                    planner_effort_high,
+                    planner_effort_medium,
+                    executor_model_focused,
+                    executor_effort_high,
+                    executor_effort_medium,
+                    prompt_empty,
+                ]
+            )
+            boss.window_id_map[win.id] = win
+            app_shortcut._apply_orchestrator_effort(boss, win, {"agy"}, "shift+tab", "medium", "medium")
+            cb = timers[-1]
+            for idx in range(1, len(win.screens)):
+                win.screen_idx = idx
+                cb(1)
+                if idx in (1, 2):
+                    self.assertEqual(win.keys, ["enter"])
+
+            self.assertEqual(win.written, ["/model"])
+            self.assertNotIn("escape", win.keys)
+            self.assertEqual(win.keys, ["enter", "tab", "left", "tab", "tab", "left", "enter"])
+
+    def test_apply_orchestrator_effort_retries_tab_in_waiting_focus(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 102
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[str] = []
+                self.keys: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, text: str) -> None:
+                self.written.append(text)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, _text: str) -> None:
+                pass
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        prompt_empty = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+        )
+        picker_orch = (
+            "Switch Model\n"
+            "  Search:\n"
+            "> Orchestrator      (current)\n"
+            "▸ Planner   ◂ [Gemini 4 Neon] ▸      1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+        )
+        planner_effort_high = (
+            "Switch Model\n"
+            "▸ Planner      Gemini 4 Neon         1 of 3    Effort  ◂ ●━━━●━━━◉───○ ▸ [high]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+        )
+        planner_effort_medium = (
+            "Switch Model\n"
+            "▸ Planner      Gemini 4 Neon         1 of 3    Effort  ◂ ●━━━◉───○───○ ▸ [medium]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+        )
+        executor_model_focused = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3    Effort    ●━━━◉───○───○    medium\n"
+            "▸ Executor  ◂ [Gemini 4 Hydrogen] ▸  1 of 3    Effort    ●━━━●━━━◉───○    high\n"
+        )
+        executor_effort_high = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3    Effort    ●━━━◉───○───○    medium\n"
+            "▸ Executor     Gemini 4 Hydrogen     1 of 3    Effort  ◂ ●━━━●━━━◉───○ ▸ [high]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+        executor_effort_medium = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3    Effort    ●━━━◉───○───○    medium\n"
+            "▸ Executor     Gemini 4 Hydrogen     1 of 3    Effort  ◂ ●━━━◉───○───○ ▸ [medium]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+
+        timers: list[object] = []
+
+        def fake_add_timer(cb, *_args, **_kwargs):
+            timers.append(cb)
+            return len(timers)
+
+        fast_data_types = types.ModuleType("kitty.fast_data_types")
+        fast_data_types.add_timer = fake_add_timer
+        fast_data_types.remove_timer = lambda *_args, **_kwargs: None
+        kitty_pkg = types.ModuleType("kitty")
+        kitty_pkg.fast_data_types = fast_data_types
+
+        clock = {"t": 100.0}
+        steps = [
+            (100.06, picker_orch),
+            (100.20, picker_orch),
+            (100.45, picker_orch),
+            (100.51, planner_effort_high),
+            (100.57, planner_effort_medium),
+            (100.63, executor_model_focused),
+            (100.69, executor_effort_high),
+            (100.75, executor_effort_medium),
+            (100.81, prompt_empty),
+        ]
+
+        with (
+            patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: clock["t"]),
+        ):
+            boss = DummyBoss()
+            win = DummyWindow([prompt_empty] + [s for _, s in steps])
+            boss.window_id_map[win.id] = win
+            app_shortcut._apply_orchestrator_effort(boss, win, {"agy"}, "shift+tab", "medium", "medium")
+            cb = timers[-1]
+            for idx, (t, _) in enumerate(steps, start=1):
+                clock["t"] = t
+                win.screen_idx = idx
+                cb(1)
+
+            self.assertNotIn("escape", win.keys)
+            self.assertEqual(win.keys, ["enter", "tab", "tab", "left", "tab", "tab", "left", "enter"])
+
+    def test_apply_orchestrator_effort_handles_short_pane_without_search_header(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 103
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[str] = []
+                self.keys: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, text: str) -> None:
+                self.written.append(text)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, _text: str) -> None:
+                pass
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        prompt_empty = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+        )
+        short_picker_no_search = (
+            "> Orchestrator      (current)\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Planner  tab Next Field  enter Select  esc Go Back\n"
+        )
+        planner_effort_high = (
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        planner_effort_medium = (
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        executor_model_focused = (
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "▸ Executor   ◂ [Gemini 4 Hydrogen] ▸ 1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+        )
+        executor_effort_med = (
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+
+        timers: list[object] = []
+
+        def fake_add_timer(cb, *_args, **_kwargs):
+            timers.append(cb)
+            return len(timers)
+
+        fast_data_types = types.ModuleType("kitty.fast_data_types")
+        fast_data_types.add_timer = fake_add_timer
+        fast_data_types.remove_timer = lambda *_args, **_kwargs: None
+        kitty_pkg = types.ModuleType("kitty")
+        kitty_pkg.fast_data_types = fast_data_types
+
+        with (
+            patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+        ):
+            boss = DummyBoss()
+            win = DummyWindow(
+                [
+                    prompt_empty,
+                    short_picker_no_search,
+                    planner_effort_high,
+                    planner_effort_medium,
+                    executor_model_focused,
+                    executor_effort_med,
+                    prompt_empty,
+                ]
+            )
+            boss.window_id_map[win.id] = win
+            app_shortcut._apply_orchestrator_effort(boss, win, {"agy"}, "shift+tab", "medium", "medium")
+            cb = timers[-1]
+            for idx in range(1, len(win.screens)):
+                win.screen_idx = idx
+                cb(1)
+
+            self.assertNotIn("escape", win.keys)
+            self.assertEqual(win.keys, ["enter", "tab", "left", "tab", "tab", "enter"])
+
+    def test_run_agy_cycle_effort_orchestrator_syncs_when_statusline_matches_without_cache(self) -> None:
+        class DummyWindow:
+            def __init__(self, screen: str) -> None:
+                self.id = 104
+                self.destroyed = False
+                self.screen = screen
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screen
+
+        class DummyOverlay:
+            def __init__(self, oid: int = 997) -> None:
+                self.id = oid
+                self.destroyed = False
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+                self.callbacks: list[object] = []
+
+            def run_kitten_with_metadata(
+                self, kitten: str, args: list[str], custom_callback=None, **_kwargs
+            ):
+                self.callbacks.append(custom_callback)
+                return DummyOverlay()
+
+        screen = (
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────────────────\n"
+            "[default]  ─7%──────────────────────|──────────────────────1M─  Orchestrator (Neon/Hydrogen) (high/high)\n"
+        )
+
+        with patch.object(app_shortcut, "_matches_foreground_app", return_value=True):
+            boss = DummyBoss()
+            win = DummyWindow(screen)
+            boss.window_id_map[win.id] = win
+
+            # Without optimistic cache, statusline could be stale from another window's settings.json edit.
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            cb = boss.callbacks[-1]
+            with patch.object(app_shortcut, "_apply_orchestrator_effort") as apply_mock:
+                cb({"effort": "high"}, win.id, boss)
+                apply_mock.assert_called_once_with(
+                    boss, win, {"agy"}, "shift+tab", "high", executor_target="high"
+                )
+
+            # Immediately afterwards, per-window optimistic cache is populated -> confirming same effort is a no-op.
+            app_shortcut._run_agy_cycle_effort(boss, win, {"agy"}, "shift+tab")
+            cb2 = boss.callbacks[-1]
+            with patch.object(app_shortcut, "_apply_orchestrator_effort") as apply_mock:
+                cb2({"effort": "high"}, win.id, boss)
+                apply_mock.assert_not_called()
+
 
 class TestStatuslineOrchestratorEffort(unittest.TestCase):
     def _write_settings(self, tmpdir: str, payload: dict) -> Path:
