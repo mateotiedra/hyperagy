@@ -32,7 +32,7 @@ Arguments:
 Examples:
     map ctrl+m       kitten app_shortcut.py agy ctrl+m       stash-cmd /model
     map ctrl+shift+p kitten app_shortcut.py agy ctrl+shift+p agy-mode plan
-    map ctrl+p       kitten app_shortcut.py agy ctrl+p       agy-cycle-model Gemini 4 Neon|Gemini 4 Hydrogen|Orchestrator
+    map ctrl+p       kitten app_shortcut.py agy ctrl+p       agy-cycle-model Gemini 4 Neon|Gemini Helium|Orchestrator
     map shift+tab    kitten app_shortcut.py agy shift+tab    agy-cycle-effort
     map alt+x        kitten app_shortcut.py agy alt+x        agy-stash
     map alt+w        kitten app_shortcut.py agy alt+w        agy-worktree
@@ -69,7 +69,7 @@ _EFFORT_OPTIMISTIC_TTL_S = 2.0
 
 _DEFAULT_MODEL_CYCLE = (
     "Gemini 4 Neon",
-    "Gemini 4 Hydrogen",
+    "Gemini Helium",
     "Orchestrator",
 )
 _MODEL_OPTIMISTIC_TTL_S = 3.0
@@ -307,7 +307,7 @@ def _effort_levels_for_model(model_name: str, current_effort: str) -> list[str]:
         if m:
             target = m.group(1).split("/", 1)[0].strip()
     lower = target.lower()
-    if any(tok in lower for tok in ("neon", "hydrogen")):
+    if any(tok in lower for tok in ("neon", "helium", "hydrogen")):
         levels = ["low", "medium", "high", "xhigh"]
     else:
         levels = ["low", "medium", "high"]
@@ -399,6 +399,53 @@ def _parse_focused_executor_effort(screen_text: str) -> str | None:
 
 def _has_orchestrator_effort_picker(screen_text: str) -> bool:
     return bool(_ORCH_EFFORT_PICKER_RE.search(screen_text))
+
+
+def _is_model_picker_open(screen_text: str) -> bool:
+    return (
+        "Switch Model" in screen_text
+        or "Search:" in screen_text
+        or "Go Back" in screen_text
+    )
+
+
+def _begin_picker_close(w: Any, state: dict[str, Any], tick_now: float) -> None:
+    """Send initial Escape from a filtered picker and track two-step dismissal."""
+    w.send_key("escape")
+    state["phase"] = "closing"
+    state["close_sent_at"] = tick_now
+    state["close_escapes"] = 1
+
+
+def _advance_picker_closing(
+    boss: Any,
+    window_id: int,
+    w: Any,
+    state: dict[str, Any],
+    scr: str,
+    vis: bool,
+    cur_text: str,
+    effective_draft: str,
+    tick_now: float,
+) -> None:
+    """Dismiss a two-step Switch Model picker (Clear search -> Go Back) and restore draft."""
+    if vis:
+        if effective_draft and not cur_text:
+            w.paste_text(effective_draft)
+        _cancel_stash(boss, window_id)
+        return
+    if (
+        state["close_escapes"] < 2
+        and _is_model_picker_open(scr)
+        and (
+            "Go Back" in scr
+            or tick_now - state["close_sent_at"] >= _ORCH_STEP_WAIT_S
+        )
+    ):
+        w.send_key("escape")
+        state["close_escapes"] += 1
+        state["close_sent_at"] = tick_now
+        state["phase"] = "waiting_return"
 
 
 def _effort_step_direction(current_effort: str, target_effort: str) -> str | None:
@@ -736,6 +783,8 @@ def _apply_orchestrator_effort(
         "executor_tabs": 0,
         "last_tab_screen": "",
         "left_planner_effort": False,
+        "close_sent_at": 0.0,
+        "close_escapes": 0,
         **_init_clear_state(draft, now),
     }
 
@@ -878,8 +927,7 @@ def _apply_orchestrator_effort(
                 state["focus_sent_at"] = tick_now
                 state["focus_retries"] = 0
             elif tick_now - state["filter_sent_at"] >= _MODEL_FILTER_WAIT_S:
-                w.send_key("escape")
-                state["phase"] = "waiting_return"
+                _begin_picker_close(w, state, tick_now)
             return
 
         if phase == "waiting_focus":
@@ -958,6 +1006,12 @@ def _apply_orchestrator_effort(
                 _parse_focused_executor_effort(scr),
                 exec_target,
                 commit_picker,
+            )
+            return
+
+        if phase == "closing":
+            _advance_picker_closing(
+                boss, window_id, w, state, scr, vis, cur_text, effective_draft, tick_now
             )
             return
 
@@ -1160,6 +1214,8 @@ def _apply_model_selection(
         "started_at": now,
         "picker_wait_started": picker_wait_started,
         "filter_sent_at": 0.0,
+        "close_sent_at": 0.0,
+        "close_escapes": 0,
         **_init_clear_state(draft, now),
     }
 
@@ -1199,9 +1255,13 @@ def _apply_model_selection(
                 state["phase"] = "waiting_filter"
                 state["filter_sent_at"] = tick_now
             elif tick_now - state["picker_wait_started"] >= _MODEL_PICKER_WAIT_S:
-                if vis and not cur_text and effective_draft:
-                    w.paste_text(effective_draft)
-                _cancel_stash(boss, window_id)
+                if not vis:
+                    w.send_key("escape")
+                    state["phase"] = "waiting_return"
+                else:
+                    if not cur_text and effective_draft:
+                        w.paste_text(effective_draft)
+                    _cancel_stash(boss, window_id)
             return
 
         if phase == "waiting_filter":
@@ -1209,8 +1269,13 @@ def _apply_model_selection(
                 w.send_key("enter")
                 state["phase"] = "waiting_return"
             elif tick_now - state["filter_sent_at"] >= _MODEL_FILTER_WAIT_S:
-                w.send_key("escape")
-                state["phase"] = "waiting_return"
+                _begin_picker_close(w, state, tick_now)
+            return
+
+        if phase == "closing":
+            _advance_picker_closing(
+                boss, window_id, w, state, scr, vis, cur_text, effective_draft, tick_now
+            )
             return
 
         if phase == "waiting_return":

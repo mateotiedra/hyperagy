@@ -315,6 +315,10 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         self.assertEqual(app_shortcut._next_effort("Gemini 4 Neon", "medium"), "high")
         self.assertEqual(app_shortcut._next_effort("Gemini 4 Neon", "high"), "xhigh")
         self.assertEqual(app_shortcut._next_effort("Gemini 4 Neon", "xhigh"), "low")
+        self.assertEqual(
+            app_shortcut._effort_levels_for_model("Gemini Helium", "medium"),
+            ["low", "medium", "high", "xhigh"],
+        )
 
     def test_effort_cycling_3_tiers(self) -> None:
         self.assertEqual(app_shortcut._next_effort("Gemini 4 Carbon", "high"), "low")
@@ -491,11 +495,11 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         )
 
     def test_model_cycling(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Orchestrator"]
+        models = ["Gemini 4 Neon", "Gemini Helium", "Orchestrator"]
         self.assertEqual(list(app_shortcut._DEFAULT_MODEL_CYCLE), models)
         self.assertEqual(model_overlay._DEFAULT_MODELS, models)
-        self.assertEqual(app_shortcut._next_model("Gemini 4 Neon", models), "Gemini 4 Hydrogen")
-        self.assertEqual(app_shortcut._next_model("Gemini 4 Hydrogen", models), "Orchestrator")
+        self.assertEqual(app_shortcut._next_model("Gemini 4 Neon", models), "Gemini Helium")
+        self.assertEqual(app_shortcut._next_model("Gemini Helium", models), "Orchestrator")
         self.assertEqual(app_shortcut._next_model("Orchestrator", models), "Gemini 4 Neon")
         self.assertEqual(app_shortcut._next_model("Orchestrator (Neon)", models), "Gemini 4 Neon")
         self.assertEqual(app_shortcut._next_model("Claude Opus 5.5", models), "Gemini 4 Neon")
@@ -647,7 +651,7 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             "──────────────────────────────────────────────────────────────────────────────────────\n"
             "[default]  ─7%──────────────────────|──────────────────────1M─  Gemini 4 Neon (medium)\n"
         )
-        models = ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Orchestrator"]
+        models = ["Gemini 4 Neon", "Gemini Helium", "Orchestrator"]
 
         fast_data_types = types.ModuleType("kitty.fast_data_types")
         fast_data_types.add_timer = lambda *_args, **_kwargs: 1
@@ -664,11 +668,11 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
             patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
         ):
-            # 1st press on Gemini 4 Neon -> opens overlay preselecting Gemini 4 Hydrogen (index 1)
+            # 1st press on Gemini 4 Neon -> opens overlay preselecting Gemini Helium (index 1)
             app_shortcut._run_agy_cycle_model(boss, win, {"agy"}, "ctrl+p", models)
             self.assertEqual(
                 boss.calls,
-                [("model_overlay.py", ["Gemini 4 Neon|Gemini 4 Hydrogen|Orchestrator", "1"])],
+                [("model_overlay.py", ["Gemini 4 Neon|Gemini Helium|Orchestrator", "1"])],
             )
 
             # Pressing Ctrl+P while overlay is open forwards ctrl+p to overlay
@@ -1504,20 +1508,20 @@ class TestEffortOverlayRendering(unittest.TestCase):
 
 class TestModelOverlayRendering(unittest.TestCase):
     def test_full_line_and_ansi_stripping(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Orchestrator"]
+        models = ["Gemini 4 Neon", "Gemini Helium", "Orchestrator"]
         plain = model_overlay.render_model_line(models, 1, ansi=False)
         self.assertEqual(
             plain,
-            "Model    ○ Gemini 4 Neon   ◉ Gemini 4 Hydrogen   ○ Orchestrator",
+            "Model    ○ Gemini 4 Neon   ◉ Gemini Helium   ○ Orchestrator",
         )
         styled = model_overlay.render_model_line(models, 1, ansi=True)
         self.assertIn("\033[", styled)
         self.assertEqual(statusline.ANSI_RE.sub("", styled), plain)
 
     def test_compact_fallback_when_narrow(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini 4 Hydrogen", "Orchestrator"]
+        models = ["Gemini 4 Neon", "Gemini Helium", "Orchestrator"]
         plain = model_overlay.render_model_line(models, 1, ansi=False, max_cols=40)
-        self.assertEqual(plain, "Model    ◂  ◉ Gemini 4 Hydrogen  ▸  (2/3)")
+        self.assertEqual(plain, "Model    ◂  ◉ Gemini Helium  ▸  (2/3)")
         styled = model_overlay.render_model_line(models, 1, ansi=True, max_cols=40)
         self.assertIn("\033[", styled)
         self.assertEqual(statusline.ANSI_RE.sub("", styled), plain)
@@ -2126,6 +2130,175 @@ class TestPromptClearingAndModelSelection(unittest.TestCase):
             win.screen_idx = 2
             cb(1)
 
+        self.assertEqual(win.pasted, [draft])
+        self.assertNotIn(win.id, getattr(boss, "_app_shortcut_stashes", {}))
+
+    def test_waiting_filter_timeout_dismisses_two_step_and_single_step_picker(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 106
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[object] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        draft = "keep my prompt"
+        no_match = (
+            "Switch Model\n"
+            "  Search: Unknown Model\n"
+            "  No models match \"Unknown Model\"\n"
+            "Keyboard: esc Clear search\n"
+        )
+        cleared_picker = (
+            "Switch Model\n"
+            "  Search:\n"
+            "> Orchestrator      (current)\n"
+            "Keyboard: ↑/↓ Navigate  enter Select  esc Go Back\n"
+        )
+
+        # Case 1: 1st escape only clears search -> sees esc Go Back -> sends 2nd escape
+        screens_two_step = [
+            self._make_prompt([draft]),
+            self._make_prompt([]),
+            "Switch Model\n  Search:\n> Orchestrator\n",
+            no_match,
+            no_match,
+            cleared_picker,
+            self._make_prompt([]),
+        ]
+        timers: list[object] = []
+        times = iter([10.0, 10.06, 10.12, 10.18, 11.40, 11.46, 11.52])
+        boss = DummyBoss()
+        win = DummyWindow(screens_two_step)
+        boss.window_id_map[win.id] = win
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            app_shortcut._apply_model_selection(boss, win, {"agy"}, "Unknown Model")
+            cb = timers[-1]
+            for idx in range(1, len(screens_two_step)):
+                win.screen_idx = idx
+                cb(1)
+
+        self.assertEqual(win.keys.count("escape"), 2)
+        self.assertEqual(win.pasted, [draft])
+        self.assertNotIn(win.id, getattr(boss, "_app_shortcut_stashes", {}))
+
+        # Case 2: 1st escape returns straight to prompt -> does NOT send a 2nd escape
+        screens_one_step = [
+            self._make_prompt([draft]),
+            self._make_prompt([]),
+            "Switch Model\n  Search:\n> Orchestrator\n",
+            no_match,
+            no_match,
+            self._make_prompt([]),
+        ]
+        timers2: list[object] = []
+        times2 = iter([20.0, 20.06, 20.12, 20.18, 21.40, 21.46])
+        boss2 = DummyBoss()
+        win2 = DummyWindow(screens_one_step)
+        boss2.window_id_map[win2.id] = win2
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers2)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: next(times2)),
+        ):
+            app_shortcut._apply_model_selection(boss2, win2, {"agy"}, "Unknown Model")
+            cb2 = timers2[-1]
+            for idx in range(1, len(screens_one_step)):
+                win2.screen_idx = idx
+                cb2(1)
+
+        self.assertEqual(win2.keys.count("escape"), 1)
+        self.assertEqual(win2.pasted, [draft])
+        self.assertNotIn(win2.id, getattr(boss2, "_app_shortcut_stashes", {}))
+
+    def test_orchestrator_effort_waiting_filter_timeout_dismisses_two_step_picker(self) -> None:
+        class DummyWindow:
+            def __init__(self, screens: list[str]) -> None:
+                self.id = 107
+                self.destroyed = False
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[object] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        draft = "keep orchestrator draft"
+        no_orch_match = (
+            "Switch Model\n"
+            "  Search: Orchestrator\n"
+            "  No models match \"Orchestrator\"\n"
+            "Keyboard: esc Clear search\n"
+        )
+        cleared_picker = (
+            "Switch Model\n"
+            "  Search:\n"
+            "> Gemini 4 Neon\n"
+            "Keyboard: ↑/↓ Navigate  enter Select  esc Go Back\n"
+        )
+        screens = [
+            self._make_prompt([draft]),
+            self._make_prompt([]),
+            "Switch Model\n  Search:\n> Gemini 4 Neon\n",
+            no_orch_match,
+            no_orch_match,
+            cleared_picker,
+            self._make_prompt([]),
+        ]
+        timers: list[object] = []
+        times = iter([30.0, 30.06, 30.12, 30.18, 31.40, 31.46, 31.52])
+        boss = DummyBoss()
+        win = DummyWindow(screens)
+        boss.window_id_map[win.id] = win
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            app_shortcut._apply_orchestrator_effort(boss, win, {"agy"}, "shift+tab", "medium")
+            cb = timers[-1]
+            for idx in range(1, len(screens)):
+                win.screen_idx = idx
+                cb(1)
+
+        self.assertEqual(win.keys.count("escape"), 2)
         self.assertEqual(win.pasted, [draft])
         self.assertNotIn(win.id, getattr(boss, "_app_shortcut_stashes", {}))
 

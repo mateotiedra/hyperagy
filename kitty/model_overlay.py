@@ -13,7 +13,7 @@ _RESET = "\033[0m"
 
 _DEFAULT_MODELS = [
     "Gemini 4 Neon",
-    "Gemini 4 Hydrogen",
+    "Gemini Helium",
     "Orchestrator",
 ]
 
