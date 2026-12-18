@@ -20,6 +20,8 @@ Arguments:
                                           unstash on next press, or swap if both are non-empty)
                     - `agy-worktree`:     open the Kitty Git worktree picker overlay to switch or
                                           launch agy in a sibling worktree on a new synced branch
+                    - `agy-pin`:          toggle pin state on the active agy session
+                    - `agy-resume`:       open the Kitty Resume overlay (pinned sessions first)
                     - `agy-overlay`:      launch an external script in a Kitty overlay with
                                           HYPERAGY_APP_PID, HYPERAGY_APP_CWD, and
                                           HYPERAGY_KITTY_WINDOW_ID
@@ -34,14 +36,18 @@ Examples:
     map shift+tab    kitten app_shortcut.py agy shift+tab    agy-cycle-effort
     map alt+x        kitten app_shortcut.py agy alt+x        agy-stash
     map alt+w        kitten app_shortcut.py agy alt+w        agy-worktree
+    map alt+k        kitten app_shortcut.py agy alt+k        agy-pin
+    map alt+r        kitten app_shortcut.py agy alt+r        agy-resume
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 from typing import Any
 
@@ -1484,6 +1490,141 @@ def _run_agy_worktree(
         overlays[window_id] = overlay_win.id
 
 
+_SESSION_PINS_MOD: Any | None = None
+
+
+def _load_session_pins() -> Any:
+    """Load agy/session_pins.py lazily without relying on module __file__."""
+    global _SESSION_PINS_MOD
+    if _SESSION_PINS_MOD is not None:
+        return _SESSION_PINS_MOD
+
+    candidates: list[Path] = []
+    mod_file = globals().get("__file__")
+    if isinstance(mod_file, str) and mod_file:
+        candidates.append(
+            Path(mod_file).resolve().parent.parent / "agy" / "session_pins.py"
+        )
+    candidates.append(Path.home() / ".gemini" / "antigravity-cli" / "session_pins.py")
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location("hyperagy_session_pins", path)
+        if spec is None or spec.loader is None:
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SESSION_PINS_MOD = mod
+        return mod
+
+    raise ImportError("Could not locate agy/session_pins.py")
+
+
+def _run_agy_pin(
+    boss: Any, window: Any, apps: set[str], fallback_key: str
+) -> None:
+    visible, _, _ = _parse_agy_prompt(window.as_text())
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    agy_pid = _foreground_app_pid(window, apps)
+    if agy_pid is None:
+        return
+
+    pins = _load_session_pins()
+    conv_id = pins.find_agy_conversation_for_pid(agy_pid)
+    if not conv_id:
+        return
+
+    pins.toggle_pin(conv_id)
+    pins.nudge_agy_statusline(agy_pid)
+
+
+def _build_resume_tab_launch_args(
+    cwd: str,
+    path_env: str,
+    agy_bin: str,
+    conversation_id: str,
+    source_window_id: int,
+) -> list[str]:
+    return [
+        "--type=tab",
+        f"--source-window=id:{source_window_id}",
+        f"--cwd={cwd}",
+        f"--env=PATH={path_env}",
+        "--",
+        agy_bin,
+        "--resume",
+        conversation_id,
+    ]
+
+
+def _run_agy_resume(
+    boss: Any, window: Any, apps: set[str], fallback_key: str
+) -> None:
+    overlays = _boss_store(boss, "_app_shortcut_resume_overlays")
+    window_id = window.id
+    existing_overlay_id = overlays.get(window_id)
+    if existing_overlay_id is not None:
+        overlay_win = boss.window_id_map.get(existing_overlay_id)
+        if overlay_win is not None and not overlay_win.destroyed:
+            return
+        overlays.pop(window_id, None)
+
+    visible, _, _ = _parse_agy_prompt(window.as_text())
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    cwd, path_env = _foreground_app_context(window, apps)
+    agy_pid = _foreground_app_pid(window, apps)
+    pins = _load_session_pins()
+    current_conv_id = (
+        pins.find_agy_conversation_for_pid(agy_pid) if agy_pid is not None else ""
+    )
+
+    def on_overlay_done(data: Any, target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_resume_overlays").pop(target_wid, None)
+        if not isinstance(data, dict):
+            return
+        action = data.get("action")
+        conv_id = str(data.get("conversation_id") or "").strip()
+        if not conv_id:
+            return
+
+        if action == "resume":
+            if conv_id == current_conv_id:
+                return
+            w = b.window_id_map.get(target_wid)
+            if w is None or w.destroyed or not _matches_foreground_app(w, apps):
+                return
+            _run_stash_cmd(b, w, apps, fallback_key, f"/resume {conv_id}")
+        elif action == "resume_tab":
+            raw_cwd = str(data.get("cwd") or "").strip()
+            target_cwd = raw_cwd if (raw_cwd and os.path.isdir(raw_cwd)) else cwd
+            agy_bin = shutil.which("agy", path=path_env) or "agy"
+            b.launch(
+                *_build_resume_tab_launch_args(
+                    target_cwd, path_env, agy_bin, conv_id, target_wid
+                )
+            )
+
+    def on_overlay_removed(target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_resume_overlays").pop(target_wid, None)
+
+    overlay_win = boss.run_kitten_with_metadata(
+        "resume_overlay.py",
+        args=[cwd, current_conv_id, str(agy_pid or "")],
+        window=window,
+        custom_callback=on_overlay_done,
+        action_on_removal=on_overlay_removed,
+    )
+    if overlay_win is not None:
+        overlays[window_id] = overlay_win.id
+
+
 @result_handler(no_ui=True)
 def handle_result(
     args: list[str], answer: str, target_window_id: int, boss: Any
@@ -1524,6 +1665,10 @@ def handle_result(
         _run_agy_stash(boss, window, apps, fallback_key)
     elif mode == "agy-worktree":
         _run_agy_worktree(boss, window, apps, fallback_key)
+    elif mode == "agy-pin":
+        _run_agy_pin(boss, window, apps, fallback_key)
+    elif mode == "agy-resume":
+        _run_agy_resume(boss, window, apps, fallback_key)
     elif mode == "agy-overlay" and payload:
         _run_agy_overlay(boss, window, apps, fallback_key, payload)
     elif mode == "text" and payload:

@@ -22,8 +22,67 @@ from pathlib import Path
 from typing import Any, Iterator
 
 SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
+AGY_PINS_FILE = Path.home() / ".gemini" / "antigravity-cli" / "session-pins.json"
+OMP_PINS_FILE = Path.home() / ".omp" / "agent" / "session-pins.json"
 STATE_ORDER = {"waiting": 0, "working": 1, "idle": 2}
 STATE_ICON = {"waiting": "🔔", "working": "🚀", "idle": "💤"}
+
+
+def _read_pin_file(path: Path) -> set[str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {item.strip() for item in data if isinstance(item, str) and item.strip()}
+
+
+def load_pinned_ids(
+    agy_pins_path: Path | None = None,
+    omp_pins_path: Path | None = None,
+) -> set[str]:
+    """Return the combined set of pinned session IDs from agy and omp pin files."""
+    agy_path = agy_pins_path or Path(
+        os.environ.get("HYPERAGY_PINS_FILE") or AGY_PINS_FILE
+    )
+    omp_path = omp_pins_path or Path(
+        os.environ.get("HYPERAGY_OMP_PINS_FILE") or OMP_PINS_FILE
+    )
+    return _read_pin_file(agy_path) | _read_pin_file(omp_path)
+
+
+def is_entry_pinned(entry: dict[str, Any], pinned_ids: set[str]) -> bool:
+    """Return True if a session-bridge entry matches a pinned agy or omp session ID."""
+    if not pinned_ids:
+        return False
+    for key in ("agyConversationId", "sessionId"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip() in pinned_ids:
+            return True
+    return False
+
+
+def format_entry_line(
+    idx: int,
+    entry: dict[str, Any],
+    home: str,
+    *,
+    pinned: bool = False,
+) -> str:
+    """Format a single fzf line for a session-bridge entry."""
+    state = entry.get("state", "idle")
+    icon = STATE_ICON.get(state, "💤")
+    name = entry.get("sessionName") or f"pid-{entry.get('pid')}"
+    elapsed = format_elapsed(entry.get("waitingSince")) if state == "waiting" else ""
+    elapsed_part = f" ({elapsed})" if elapsed else ""
+    cwd = str(entry.get("cwd") or "")
+    if cwd == home:
+        cwd = "~"
+    elif cwd.startswith(home + "/"):
+        cwd = "~" + cwd[len(home) :]
+    pin_prefix = "📌 " if pinned else ""
+    return f"{idx}\t{icon} {pin_prefix}{name}{elapsed_part} — {cwd}"
 
 
 def read_proc_info(pid: int) -> tuple[str, str, int, int] | None:
@@ -158,9 +217,11 @@ def load_sessions(
     active_win_id: int | None,
     active_kitty_pid: int | None = None,
     active_sock: str | None = None,
+    pinned_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not SESSIONS_DIR.exists():
         return []
+    pins = load_pinned_ids() if pinned_ids is None else pinned_ids
     entries: list[dict[str, Any]] = []
     for p in SESSIONS_DIR.glob("*.json"):
         try:
@@ -210,6 +271,7 @@ def load_sessions(
     entries.sort(
         key=lambda e: (
             STATE_ORDER.get(e.get("state", "idle"), 9),
+            0 if is_entry_pinned(e, pins) else 1,
             e.get("waitingSince") or e.get("updatedAt") or "",
         )
     )
@@ -249,26 +311,22 @@ def main() -> None:
         f"unix:/tmp/kitty-{active_kitty_pid}" if active_kitty_pid else None
     )
 
-    entries = load_sessions(active_win_id, active_kitty_pid, active_sock)
+    pinned_ids = load_pinned_ids()
+    entries = load_sessions(
+        active_win_id, active_kitty_pid, active_sock, pinned_ids=pinned_ids
+    )
     if not entries:
         print("No other omp/agy sessions found. Press Esc or Enter to close.")
         wait_for_dismiss()
         return
 
     home = str(Path.home())
-    lines: list[str] = []
-    for idx, e in enumerate(entries):
-        state = e.get("state", "idle")
-        icon = STATE_ICON.get(state, "💤")
-        name = e.get("sessionName") or f"pid-{e.get('pid')}"
-        elapsed = format_elapsed(e.get("waitingSince")) if state == "waiting" else ""
-        elapsed_part = f" ({elapsed})" if elapsed else ""
-        cwd = str(e.get("cwd") or "")
-        if cwd == home:
-            cwd = "~"
-        elif cwd.startswith(home + "/"):
-            cwd = "~" + cwd[len(home) :]
-        lines.append(f"{idx}\t{icon} {name}{elapsed_part} — {cwd}")
+    lines = [
+        format_entry_line(
+            idx, e, home, pinned=is_entry_pinned(e, pinned_ids)
+        )
+        for idx, e in enumerate(entries)
+    ]
 
     fzf = subprocess.run(
         [

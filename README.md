@@ -34,7 +34,8 @@
 - **One-key model cycling** — Press `Ctrl+P` to open a clean single-line Kitty model picker overlay (preselected to the next model in `Gemini 4 Neon → Gemini 4 Hydrogen → Orchestrator`, cycling on extra `Ctrl+P` presses) and apply the selected model via `/model` on `Ctrl` release or `Enter`, without losing your draft.
 - **Instant `plan` mode toggle** — Press `Ctrl+Shift+P` to jump straight into `[plan]` mode without losing your draft; press `Ctrl+Shift+P` again to return to your previous mode.
 - **Dark-Sakura 2-line status bar** — Full-width dynamic context bar (color-coded by usage), mode badge, active model & thinking level (including Orchestrator Planner/Executor effort), git status (`+staged ?untracked`), active subagent count, and live cross-window session counters.
-- **Live session switcher** — Press `Ctrl+Space` from anywhere in Kitty to jump straight to any active `agy` (or `omp`) session, sorted by `waiting → working → idle`.
+- **Live session switcher** — Press `Ctrl+Space` from anywhere in Kitty to jump straight to any active `agy` (or `omp`) session, sorted by `waiting → working → idle` (with pinned sessions first and marked `📌`).
+- **Session pinning & Resume overlay (`/pin`, `/unpin`, `Alt+K`, `Alt+R`)** — Pin or unpin the active (or a target) session at the top of the resume list via `/pin [id]` / `/unpin [id]` (intercepted instantaneously at zero LLM cost by a `PreInvocation` hook) or `Alt+K`, view the `📌` badge in the status line and `Ctrl+Space` switcher, and press `Alt+R` to open a searchable Dark-Sakura Resume overlay (`Pinned` / `Recent`) to resume in place or open in a new Kitty tab (`Alt+Enter`).
 - **Automatic Kitty tab titles** — Kitty tabs automatically track the active `agy` conversation subject while preserving manual tab renames.
 - **Parallel Git worktree launcher** — Press `Alt+W` in `agy` to open a Kitty overlay listing sibling Git worktrees with live `agy`/`omp` occupancy indicators, synchronize `main` with `origin/main`, create a new branch, and launch `agy` in a new Kitty tab (or switch the current worktree in place).
 - **Zero interference outside `agy`** — Every shortcut checks the foreground process and passes the original key through untouched in `zsh`, `vim`, `tmux`, or when an `agy` overlay is already open.
@@ -53,6 +54,8 @@
 | **`Alt + S`** | Run `/compact` *(stashes & restores draft)* | Normal `Alt+S` |
 | **`Alt + X`** | Stash / unstash / swap prompt draft | Normal `Alt+X` *(also when prompt & stash are empty)* |
 | **`Alt + W`** | Open Git worktree picker & launch `agy` on a synced branch | Normal `Alt+W` *(e.g., `omp`'s own `Alt+W` extension)* |
+| **`Alt + K`** | Toggle pin (`📌`) on the active `agy` session | Normal `Alt+K` |
+| **`Alt + R`** | Open Kitty Resume overlay (pinned sessions first) | Normal `Alt+R` |
 | **`Ctrl + Space`** | Open Kitty overlay switcher for all live sessions | Same (global Kitty overlay) |
 
 ---
@@ -78,7 +81,7 @@ cd hyperagy
 `install.sh` is idempotent and:
 1. Symlinks the Kitty kittens, session switcher, and `hyperagy.conf` into `~/.config/kitty/`.
 2. Appends `include hyperagy.conf` to `~/.config/kitty/kitty.conf` (if not already present).
-3. Symlinks `statusline.py` and `session-bridge-hook.py` into `~/.gemini/antigravity-cli/`, and merges `agy/hooks.json` into `~/.gemini/config/hooks.json`.
+3. Symlinks `statusline.py`, `session-bridge-hook.py`, `session_pins.py`, and `pin-hook.py` into `~/.gemini/antigravity-cli/`, merges `agy/hooks.json` into `~/.gemini/config/hooks.json`, and symlinks `/pin` and `/unpin` skills into `~/.gemini/config/skills/`.
 4. Symlinks `omp/extensions/session-bridge` into `~/.omp/agent/extensions/session-bridge` (when `~/.omp/agent` exists).
 5. Reloads all running Kitty instances via `kitten @ load-config`.
 
@@ -125,6 +128,8 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 | `agy-cycle-effort` | Open Kitty effort slider overlay and apply selected level via `/effort` or Orchestrator `/model` (with draft stash) | `map shift+tab kitten app_shortcut.py agy shift+tab agy-cycle-effort` |
 | `agy-stash` | Toggle-stash current prompt draft (stash, unstash, or swap) | `map alt+x kitten app_shortcut.py agy alt+x agy-stash` |
 | `agy-worktree` | Open Git worktree picker overlay, sync `main`, create branch, and launch `agy` in a new Kitty tab | `map alt+w kitten app_shortcut.py agy alt+w agy-worktree` |
+| `agy-pin` | Toggle pin (`📌`) on the active `agy` session | `map alt+k kitten app_shortcut.py agy alt+k agy-pin` |
+| `agy-resume` | Open Kitty Resume overlay with pinned sessions at the top | `map alt+r kitten app_shortcut.py agy alt+r agy-resume` |
 | `agy-overlay` | Launch an external overlay script with `HYPERAGY_APP_PID`, `HYPERAGY_APP_CWD`, and `HYPERAGY_KITTY_WINDOW_ID` | `map alt+o kitten app_shortcut.py agy alt+o agy-overlay ~/.local/bin/my-overlay` |
 | `text` | Inject text without pressing `Enter` | `map alt+g kitten app_shortcut.py agy alt+g text /goal` |
 | `key` | Send one or more key chords via Kitty's `send_key` | `map alt+k kitten app_shortcut.py agy alt+k key ctrl+l` |
@@ -181,9 +186,13 @@ hyperagy/
 │   ├── hyperagy.conf               # Kitty keybinding snippet (included from kitty.conf)
 │   ├── model_overlay.py            # Single-line Kitty overlay model picker
 │   ├── worktree_overlay.py         # Kitty overlay Git worktree picker & branch launcher
+│   ├── resume_overlay.py           # Kitty overlay session resume picker (pinned first)
 │   └── session-bridge-switcher.py  # Ctrl+Space overlay to jump between live sessions
 ├── agy/
-│   ├── hooks.json                    # Lifecycle hook config (PreToolUse/PostToolUse/Stop)
+│   ├── hooks.json                    # Lifecycle hook config (PreToolUse/PostToolUse/Stop/PreInvocation)
+│   ├── pin-hook.py                   # Instant zero-token PreInvocation hook for /pin and /unpin
+│   ├── session_pins.py               # Persistent session pin store & conversation summary reader
+│   ├── skills/                       # /pin and /unpin user skills
 │   ├── statusline.py                 # Dark-Sakura 2-line status bar + session-bridge publisher
 │   └── session-bridge-hook.py        # Hook handler for waiting/working/idle session states
 ├── omp/
@@ -192,6 +201,7 @@ hyperagy/
 ├── tests/
 │   ├── test_app_shortcut.py          # Stdlib unittest suite for prompt, status & effort logic
 │   ├── test_session_bridge.py        # Stdlib unittest suite for hook, hooks.json & switcher
+│   ├── test_session_pins.py          # Stdlib unittest suite for /pin, /unpin, hook & resume overlay
 │   └── test_worktree_overlay.py      # Stdlib unittest suite for worktree discovery, sync & overlay
 ├── install.sh                      # Idempotent symlink installer + live Kitty reload
 └── LICENSE                         # MIT

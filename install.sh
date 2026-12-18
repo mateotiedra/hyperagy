@@ -16,6 +16,7 @@ ln -sfn "$REPO_DIR/kitty/app_shortcut.py" "$KITTY_DIR/app_shortcut.py"
 ln -sfn "$REPO_DIR/kitty/effort_overlay.py" "$KITTY_DIR/effort_overlay.py"
 ln -sfn "$REPO_DIR/kitty/model_overlay.py" "$KITTY_DIR/model_overlay.py"
 ln -sfn "$REPO_DIR/kitty/worktree_overlay.py" "$KITTY_DIR/worktree_overlay.py"
+ln -sfn "$REPO_DIR/kitty/resume_overlay.py" "$KITTY_DIR/resume_overlay.py"
 ln -sfn "$REPO_DIR/kitty/session-bridge-switcher.py" "$KITTY_DIR/session-bridge-switcher.py"
 ln -sfn "$REPO_DIR/kitty/session_bridge_watcher.py" "$KITTY_DIR/session_bridge_watcher.py"
 ln -sfn "$REPO_DIR/kitty/hyperagy.conf" "$KITTY_DIR/hyperagy.conf"
@@ -31,12 +32,14 @@ else
     echo "'include hyperagy.conf' already present in $KITTY_CONF"
 fi
 
-# 3. Symlink agy status line and session-bridge hook
+# 3. Symlink agy status line, session-bridge hook, and session pin helpers
 ln -sfn "$REPO_DIR/agy/statusline.py" "$AGY_DIR/statusline.py"
 ln -sfn "$REPO_DIR/agy/session-bridge-hook.py" "$AGY_DIR/session-bridge-hook.py"
-chmod +x "$REPO_DIR/agy/statusline.py" "$REPO_DIR/agy/session-bridge-hook.py"
+ln -sfn "$REPO_DIR/agy/session_pins.py" "$AGY_DIR/session_pins.py"
+ln -sfn "$REPO_DIR/agy/pin-hook.py" "$AGY_DIR/pin-hook.py"
+chmod +x "$REPO_DIR/agy/statusline.py" "$REPO_DIR/agy/session-bridge-hook.py" "$REPO_DIR/agy/session_pins.py" "$REPO_DIR/agy/pin-hook.py"
 
-# 4. Merge session-bridge hook config into ~/.gemini/config/hooks.json
+# 4. Merge agy hooks config into ~/.gemini/config/hooks.json
 mkdir -p "$GEMINI_CONFIG_DIR"
 python3 - "$REPO_DIR/agy/hooks.json" "$GEMINI_CONFIG_DIR/hooks.json" <<'PY'
 import json
@@ -57,12 +60,31 @@ if dst_path.exists():
     except Exception:
         pass
 
-dst["session-bridge"] = src["session-bridge"]
+for name, cfg in src.items():
+    dst[name] = cfg
 tmp = dst_path.with_suffix(".json.tmp")
 tmp.write_text(json.dumps(dst, indent=2) + "\n", encoding="utf-8")
 os.replace(tmp, dst_path)
 PY
-echo "Merged 'session-bridge' hook into $GEMINI_CONFIG_DIR/hooks.json"
+echo "Merged hyperagy hooks into $GEMINI_CONFIG_DIR/hooks.json"
+
+# 4b. Symlink /pin and /unpin skills into ~/.gemini/config/skills/
+mkdir -p "$GEMINI_CONFIG_DIR/skills"
+for skill_name in pin unpin; do
+    SKILL_TARGET="$GEMINI_CONFIG_DIR/skills/$skill_name"
+    if [ -L "$SKILL_TARGET" ]; then
+        rm -f "$SKILL_TARGET"
+    elif [ -d "$SKILL_TARGET" ]; then
+        BACKUP="$SKILL_TARGET.bak"
+        if [ -e "$BACKUP" ]; then
+            BACKUP="$SKILL_TARGET.bak.$(date +%s)"
+        fi
+        mv "$SKILL_TARGET" "$BACKUP"
+        echo "Backed up existing $SKILL_TARGET to $BACKUP"
+    fi
+    ln -s "$REPO_DIR/agy/skills/$skill_name" "$SKILL_TARGET"
+    echo "Symlinked /$skill_name skill -> $SKILL_TARGET"
+done
 
 # 5. Optional omp session-bridge extension symlink
 if [ -d "$OMP_AGENT_DIR" ]; then

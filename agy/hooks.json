@@ -31,5 +31,14 @@
         "timeout": 3
       }
     ]
+  },
+  "session-pins": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "~/.gemini/antigravity-cli/pin-hook.py",
+        "timeout": 3
+      }
+    ]
   }
 }

@@ -15,6 +15,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -746,6 +747,66 @@ def read_session_badges(
     return [item[2] for item in entries]
 
 
+_SESSION_PINS_MOD: Any | None = None
+_SESSION_PINS_LOADED = False
+
+
+def _load_session_pins() -> Any | None:
+    global _SESSION_PINS_MOD, _SESSION_PINS_LOADED
+    if _SESSION_PINS_LOADED:
+        return _SESSION_PINS_MOD
+    _SESSION_PINS_LOADED = True
+    mod_path = Path(__file__).resolve().parent / "session_pins.py"
+    if not mod_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("hyperagy_session_pins", mod_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SESSION_PINS_MOD = mod
+        return mod
+    except Exception:
+        return None
+
+
+def is_conversation_pinned(conv_id: str, pins_path: Path | None = None) -> bool:
+    cid = conv_id.strip()
+    if not cid:
+        return False
+    mod = _load_session_pins()
+    if mod is None:
+        return False
+    try:
+        return bool(mod.is_pinned(cid, pins_path=pins_path))
+    except Exception:
+        return False
+
+
+def format_left_status(
+    title: str,
+    tail_left_str: str,
+    widget_str: str,
+    width: int,
+    *,
+    pinned: bool = False,
+) -> str:
+    """Format line 1's left section with optional pin badge and truncated title."""
+    pin_prefix = f"{C_ACCENT}📌{RESET} " if pinned else ""
+    pin_w = visible_len(pin_prefix)
+    if title:
+        avail_for_title = max(
+            8, width - visible_len(widget_str) - visible_len(tail_left_str) - pin_w - 8
+        )
+        max_title = min(36, avail_for_title)
+        short_title = (
+            title if len(title) <= max_title else title[: max(1, max_title - 1)] + "…"
+        )
+        return f"{pin_prefix}{C_ROSE}✦ {short_title}{RESET} {C_MUTED}>{RESET} {tail_left_str}"
+    return f"{pin_prefix}{tail_left_str}" if pinned else tail_left_str
+
+
 def main() -> None:
     try:
         raw = sys.stdin.read()
@@ -788,13 +849,11 @@ def main() -> None:
     tail_left_str = " ".join(tail_left)
 
     title = (payload.get("conversation_title") or "").strip()
-    if title:
-        avail_for_title = max(8, width - visible_len(widget_str) - visible_len(tail_left_str) - 8)
-        max_title = min(36, avail_for_title)
-        short_title = title if len(title) <= max_title else title[: max(1, max_title - 1)] + "…"
-        left_str = f"{C_ROSE}✦ {short_title}{RESET} {C_MUTED}>{RESET} {tail_left_str}"
-    else:
-        left_str = tail_left_str
+    conv_id = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
+    pinned = is_conversation_pinned(conv_id)
+    left_str = format_left_status(
+        title, tail_left_str, widget_str, width, pinned=pinned
+    )
 
     if widget_str:
         gap1 = width - visible_len(left_str) - visible_len(widget_str)
