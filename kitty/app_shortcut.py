@@ -1498,6 +1498,20 @@ def _run_agy_overlay(
     )
 
 
+def _schedule_launch(boss: Any, launch_args: list[str]) -> None:
+    """Defer boss.launch to the next tick so overlay teardown completes first."""
+    try:
+        from kitty.fast_data_types import add_timer
+    except ImportError:
+        boss.launch(*launch_args)
+        return
+
+    def _do_launch(_timer_id: int | None) -> None:
+        boss.launch(*launch_args)
+
+    add_timer(_do_launch, 0.0, False)
+
+
 def _build_worktree_launch_args(
     cwd: str, path_env: str, agy_bin: str, source_window_id: int
 ) -> list[str]:
@@ -1539,7 +1553,9 @@ def _run_agy_worktree(
             return
         launch_path = str(data.get("path_env") or path_env or os.environ.get("PATH", ""))
         agy_bin = str(data.get("agy_bin") or "agy")
-        b.launch(*_build_worktree_launch_args(target_cwd, launch_path, agy_bin, target_wid))
+        _schedule_launch(
+            b, _build_worktree_launch_args(target_cwd, launch_path, agy_bin, target_wid)
+        )
 
     def on_overlay_removed(target_wid: int, b: Any) -> None:
         _boss_store(b, "_app_shortcut_worktree_overlays").pop(target_wid, None)
@@ -1670,10 +1686,11 @@ def _run_agy_resume(
             raw_cwd = str(data.get("cwd") or "").strip()
             target_cwd = raw_cwd if (raw_cwd and os.path.isdir(raw_cwd)) else cwd
             agy_bin = shutil.which("agy", path=path_env) or "agy"
-            b.launch(
-                *_build_resume_tab_launch_args(
+            _schedule_launch(
+                b,
+                _build_resume_tab_launch_args(
                     target_cwd, path_env, agy_bin, conv_id, target_wid
-                )
+                ),
             )
 
     def on_overlay_removed(target_wid: int, b: Any) -> None:

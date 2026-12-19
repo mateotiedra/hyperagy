@@ -464,6 +464,102 @@ class TestLiteralArgsAndExecution(unittest.TestCase):
             },
         )
 
+    def test_base_options_and_branch_filtering(self) -> None:
+        self.assertEqual(
+            wo.build_base_options(Worktree("/repo/wt-1", "refs/heads/feat/a")),
+            [
+                wo.BaseOption("current", "Current branch (feat/a)", "refs/heads/feat/a"),
+                wo.BaseOption("main", "main — sync with origin/main", "refs/heads/main"),
+                wo.BaseOption("other", "Other branch...", ""),
+            ],
+        )
+        self.assertEqual(
+            wo.build_base_options(Worktree("/repo/main", "refs/heads/main")),
+            [
+                wo.BaseOption(
+                    "main",
+                    "Current branch (main) — sync with origin/main",
+                    "refs/heads/main",
+                ),
+                wo.BaseOption("other", "Other branch...", ""),
+            ],
+        )
+        self.assertEqual(
+            wo.build_base_options(Worktree("/repo/detached", None), "abc1234"),
+            [
+                wo.BaseOption("current", "Current HEAD (abc1234)", "HEAD"),
+                wo.BaseOption("main", "main — sync with origin/main", "refs/heads/main"),
+                wo.BaseOption("other", "Other branch...", ""),
+            ],
+        )
+
+        def branch_run(args):
+            if "for-each-ref" in args:
+                return "\n".join(
+                    [
+                        "feat/a",
+                        "main",
+                        "origin",
+                        "origin/HEAD",
+                        "origin/main",
+                        "feat/a",
+                        "origin/feat/b",
+                    ]
+                )
+            raise AssertionError(f"Unexpected args: {args}")
+
+        branches = wo.list_available_branches("/repo", run=branch_run)
+        self.assertEqual(branches, ["feat/a", "main", "origin/main", "origin/feat/b"])
+        self.assertEqual(wo.filter_branches(branches, ""), branches)
+        self.assertEqual(wo.filter_branches(branches, "feat b"), ["origin/feat/b"])
+        self.assertEqual(wo.filter_branches(branches, "FEAT"), ["feat/a", "origin/feat/b"])
+
+    def test_resolve_base_commit_and_local_switch(self) -> None:
+        calls: list[list[str]] = []
+
+        def local_run(args):
+            arg_list = list(args)
+            calls.append(arg_list)
+            if "status" in arg_list:
+                return ""
+            if "rev-parse" in arg_list:
+                return "deadbeef1234\n"
+            return ""
+
+        sha = wo.resolve_base_commit("/workspace/repo", "refs/heads/feature/cool", run=local_run)
+        self.assertEqual(sha, "deadbeef1234")
+
+        def failing_run(_args):
+            raise RuntimeError("missing ref")
+
+        with self.assertRaisesRegex(WorktreeError, "Could not resolve base branch: feat/missing"):
+            wo.resolve_base_commit("/workspace/repo", "refs/heads/feat/missing", run=failing_run)
+
+        calls.clear()
+        res = wo.execute_worktree_switch(
+            "/workspace/repo",
+            WORKTREES,
+            WORKTREES[1],
+            "feature/from-cool",
+            "/custom/bin:/usr/bin",
+            base_ref="refs/heads/feature/cool",
+            sync_base=False,
+            run=local_run,
+            which=lambda _cmd, path=None: "/custom/bin/agy",
+        )
+        self.assertEqual(res["action"], "launch")
+        self.assertFalse(
+            any(
+                op in arg
+                for arg in calls
+                for op in ("fetch", "push", "merge", "update-ref")
+            )
+        )
+        self.assertIn(
+            ["-C", "/workspace/feature worktree", "switch", "-c", "feature/from-cool", "deadbeef1234"],
+            calls,
+        )
+
 
 class TestRealGitIntegration(unittest.TestCase):
     def test_end_to_end_behind_main_sync_and_sibling_branch_creation(self) -> None:
@@ -557,6 +653,70 @@ class TestRealGitIntegration(unittest.TestCase):
                 expected_head,
             )
 
+    def test_end_to_end_branch_from_current_non_main_branch(self) -> None:
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        def git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", *args],
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_main = root / "repo-main"
+            repo_sibling = root / "repo-1"
+
+            git("init", "--initial-branch=main", str(repo_main))
+            (repo_main / "README.md").write_text("main\n", encoding="utf-8")
+            git("-C", str(repo_main), "add", "README.md")
+            git("-C", str(repo_main), "commit", "-m", "main initial")
+            main_sha = git("-C", str(repo_main), "rev-parse", "HEAD")
+
+            git("-C", str(repo_main), "switch", "-c", "feat/current")
+            (repo_main / "feat.txt").write_text("feat\n", encoding="utf-8")
+            git("-C", str(repo_main), "add", "feat.txt")
+            git("-C", str(repo_main), "commit", "-m", "feat commit")
+            feat_sha = git("-C", str(repo_main), "rev-parse", "HEAD")
+            self.assertNotEqual(feat_sha, main_sha)
+
+            git("-C", str(repo_main), "worktree", "add", "-b", "side-old", str(repo_sibling))
+
+            current_path, worktrees, _occ, _labels = wo.discover_worktrees(
+                str(repo_main), sessions_dir=root / "sessions"
+            )
+            target = next(
+                wt
+                for wt in worktrees
+                if os.path.realpath(wt.path) == os.path.realpath(repo_sibling)
+            )
+            res = wo.execute_worktree_switch(
+                current_path,
+                worktrees,
+                target,
+                "feat/stacked",
+                "/usr/local/bin:/usr/bin",
+                base_ref="refs/heads/feat/current",
+                sync_base=False,
+                which=lambda _cmd, path=None: "/usr/local/bin/agy",
+            )
+            self.assertEqual(res["action"], "launch")
+            self.assertEqual(
+                git("-C", target.path, "rev-parse", "--abbrev-ref", "HEAD"),
+                "feat/stacked",
+            )
+            self.assertEqual(git("-C", target.path, "rev-parse", "HEAD"), feat_sha)
+
 
 class TestWorktreeOverlayRendering(unittest.TestCase):
     def test_visible_len_and_truncate_display_handle_wide_emojis(self) -> None:
@@ -579,16 +739,47 @@ class TestWorktreeOverlayRendering(unittest.TestCase):
         self.assertIn("▸ 🟢 Available — repo-1 — refs/heads/side", select_plain)
         self.assertIn("  🔴 Active — repo-main — refs/heads/main (current)", select_plain)
 
+        base_plain = wo.render_worktree_panel(
+            phase="base",
+            labels=labels,
+            selected_idx=1,
+            base_options=["Current branch (feat/a)", "main — sync with origin/main", "Other branch..."],
+            base_selected_idx=0,
+            max_cols=70,
+            ansi=False,
+        )
+        self.assertEqual(base_plain[0], "Choose base branch")
+        self.assertIn("Target: 🟢 Available — repo-1 — refs/heads/side", base_plain)
+        self.assertIn("▸ Current branch (feat/a)", base_plain)
+
+        other_plain = wo.render_worktree_panel(
+            phase="other_branch",
+            labels=labels,
+            selected_idx=1,
+            other_branches=["feat/a", "origin/feat/b"],
+            other_selected_idx=1,
+            other_query="feat",
+            other_cursor_pos=4,
+            max_cols=70,
+            max_rows=20,
+            ansi=False,
+        )
+        self.assertEqual(other_plain[0], "Select base branch")
+        self.assertIn("Filter ❯ feat[ ]", other_plain)
+        self.assertIn("▸ origin/feat/b", other_plain)
+
         input_plain = wo.render_worktree_panel(
             phase="input",
             labels=labels,
             selected_idx=1,
+            base_label="Current branch (feat/a)",
             branch_text="feat/test",
             cursor_pos=4,
             inline_error="Invalid branch name: feat/test",
             max_cols=70,
             ansi=False,
         )
+        self.assertIn("Base: Current branch (feat/a)", input_plain)
         self.assertIn("Branch ❯ feat[/]test", input_plain)
         self.assertIn("Invalid branch name: feat/test", input_plain)
 

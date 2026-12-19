@@ -39,6 +39,12 @@ class Worktree(NamedTuple):
     branch: str | None = None
 
 
+class BaseOption(NamedTuple):
+    kind: str  # "current" | "main" | "other"
+    label: str
+    ref: str  # git ref to resolve ("" for "other")
+
+
 GitRunner = Callable[[Sequence[str]], str]
 
 
@@ -275,6 +281,54 @@ def sync_main(
         raise WorktreeError("Main synchronization could not be verified.") from exc
 
 
+def strip_branch_prefix(branch: str | None) -> str:
+    """Strip `refs/heads/` prefix from a git branch ref, or return `""` for None."""
+    if not branch:
+        return ""
+    prefix = "refs/heads/"
+    return branch[len(prefix) :] if branch.startswith(prefix) else branch
+
+
+def build_base_options(
+    current_worktree: Worktree | None, head_short_sha: str = ""
+) -> list[BaseOption]:
+    """Build selectable base-branch options with Current branch preselected first."""
+    cur_branch = strip_branch_prefix(current_worktree.branch) if current_worktree else ""
+    if cur_branch == "main":
+        return [
+            BaseOption(
+                "main",
+                "Current branch (main) — sync with origin/main",
+                "refs/heads/main",
+            ),
+            BaseOption("other", "Other branch...", ""),
+        ]
+    if cur_branch:
+        return [
+            BaseOption(
+                "current",
+                f"Current branch ({cur_branch})",
+                f"refs/heads/{cur_branch}",
+            ),
+            BaseOption("main", "main — sync with origin/main", "refs/heads/main"),
+            BaseOption("other", "Other branch...", ""),
+        ]
+    sha_suffix = f" ({head_short_sha})" if head_short_sha else ""
+    return [
+        BaseOption("current", f"Current HEAD{sha_suffix}", "HEAD"),
+        BaseOption("main", "main — sync with origin/main", "refs/heads/main"),
+        BaseOption("other", "Other branch...", ""),
+    ]
+
+
+def filter_branches(branches: Sequence[str], query: str) -> list[str]:
+    """Filter branches by case-insensitive whitespace-separated substring tokens."""
+    tokens = query.strip().lower().split()
+    if not tokens:
+        return list(branches)
+    return [b for b in branches if all(tok in b.lower() for tok in tokens)]
+
+
 def build_create_branch_args(
     target_path: str, branch_name: str, start_point: str
 ) -> list[str]:
@@ -317,6 +371,55 @@ def run_git(args: Sequence[str], timeout_s: float | None = None) -> str:
         msg = proc.stderr.strip() or f"git exited with code {proc.returncode}."
         raise WorktreeError(msg)
     return proc.stdout
+
+
+def list_available_branches(
+    repository_path: str, run: GitRunner = run_git
+) -> list[str]:
+    """List local and origin branches sorted by most recent committer date."""
+    try:
+        out = run(
+            [
+                "-C",
+                repository_path,
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(refname:short)",
+                "refs/heads",
+                "refs/remotes/origin",
+            ]
+        )
+    except Exception as exc:
+        raise WorktreeError("Could not list branches.") from exc
+
+    seen: set[str] = set()
+    branches: list[str] = []
+    for raw in out.splitlines():
+        name = raw.strip()
+        if not name or name in ("origin", "origin/HEAD") or name in seen:
+            continue
+        seen.add(name)
+        branches.append(name)
+    return branches
+
+
+def resolve_base_commit(
+    repository_path: str,
+    base_ref: str,
+    run: GitRunner = run_git,
+    on_status: Callable[[str], None] | None = None,
+) -> str:
+    """Resolve `base_ref` to a commit SHA without network calls."""
+    display_ref = strip_branch_prefix(base_ref) or base_ref
+    if on_status:
+        on_status(f"Resolving {display_ref}...")
+    try:
+        sha = run(["-C", repository_path, "rev-parse", f"{base_ref}^{{commit}}"]).strip()
+    except Exception as exc:
+        raise WorktreeError(f"Could not resolve base branch: {display_ref}") from exc
+    if not sha:
+        raise WorktreeError(f"Could not resolve base branch: {display_ref}")
+    return sha
 
 
 def _read_proc_stat(pid: int) -> tuple[str, int] | None:
@@ -441,11 +544,13 @@ def execute_worktree_switch(
     branch_input: str,
     path_env: str,
     *,
+    base_ref: str | None = None,
+    sync_base: bool = True,
     run: GitRunner = run_git,
     which: Callable[..., str | None] = shutil.which,
     on_status: Callable[[str], None] | None = None,
 ) -> dict[str, str]:
-    """Validate cleanliness, synchronize `main`, create branch, and return action."""
+    """Validate cleanliness, resolve/sync base commit, create branch, and return action."""
     branch_name = validate_branch_name(branch_input, run=run)
 
     if on_status:
@@ -467,12 +572,17 @@ def execute_worktree_switch(
             raise WorktreeError("agy binary not found in PATH.")
         agy_bin = resolved_bin
 
-    main_head = sync_main(current_path, worktrees, run, on_status=on_status)
+    if sync_base:
+        start_point = sync_main(current_path, worktrees, run, on_status=on_status)
+    else:
+        start_point = resolve_base_commit(
+            current_path, base_ref or "HEAD", run=run, on_status=on_status
+        )
 
     if on_status:
         on_status(f"Creating branch {branch_name}...")
     try:
-        run(build_create_branch_args(target.path, branch_name, main_head))
+        run(build_create_branch_args(target.path, branch_name, start_point))
     except Exception as exc:
         raise WorktreeError(f"Could not create branch: {branch_name}") from exc
 
@@ -520,11 +630,48 @@ def truncate_display(text: str, max_cols: int) -> str:
     return "".join(out) + "…"
 
 
+def _render_input_line(
+    label: str,
+    text: str,
+    cursor_pos: int,
+    placeholder: str,
+    *,
+    ansi: bool,
+    col_limit: int,
+) -> str:
+    """Render a prompt input line with cursor block or dim placeholder."""
+    if text:
+        pos = max(0, min(len(text), cursor_pos))
+        before = text[:pos]
+        at_cursor = text[pos : pos + 1] or " "
+        after = text[pos + 1 :]
+        if ansi:
+            line = (
+                f"{_C_ACTIVE}{label} ❯ {_RESET}"
+                f"{_C_LABEL}{before}\033[7m{at_cursor}\033[27m{after}{_RESET}"
+            )
+        else:
+            line = f"{label} ❯ {before}[{at_cursor}]{after}"
+    else:
+        if ansi:
+            line = f"{_C_ACTIVE}{label} ❯ {_RESET}{_C_DIM}{placeholder}{_RESET}"
+        else:
+            line = f"{label} ❯ {placeholder}"
+    return line if ansi else truncate_display(line, col_limit)
+
+
 def render_worktree_panel(
     *,
     phase: str,
     labels: Sequence[str],
     selected_idx: int,
+    base_options: Sequence[str] = (),
+    base_selected_idx: int = 0,
+    base_label: str = "",
+    other_branches: Sequence[str] = (),
+    other_selected_idx: int = 0,
+    other_query: str = "",
+    other_cursor_pos: int = 0,
     branch_text: str = "",
     cursor_pos: int = 0,
     inline_error: str = "",
@@ -532,6 +679,7 @@ def render_worktree_panel(
     message_text: str = "",
     message_kind: str = "info",
     max_cols: int = 80,
+    max_rows: int = 24,
     ansi: bool = True,
 ) -> list[str]:
     """Render lines for the Dark-Sakura worktree overlay."""
@@ -557,32 +705,95 @@ def render_worktree_panel(
         )
         return lines
 
-    if phase == "input":
-        chosen_label = labels[selected_idx] if 0 <= selected_idx < len(labels) else ""
-        lines.append(style(_C_TITLE, truncate_display("New branch name", col_limit)))
+    chosen_label = labels[selected_idx] if 0 <= selected_idx < len(labels) else ""
+
+    if phase == "base":
+        lines.append(style(_C_TITLE, truncate_display("Choose base branch", col_limit)))
         if chosen_label:
             lines.append(
                 style(_C_MAUVE, truncate_display(f"Target: {chosen_label}", col_limit))
             )
         lines.append("")
-        if branch_text:
-            pos = max(0, min(len(branch_text), cursor_pos))
-            before = branch_text[:pos]
-            at_cursor = branch_text[pos : pos + 1] or " "
-            after = branch_text[pos + 1 :]
-            if ansi:
-                prompt_line = (
-                    f"{_C_ACTIVE}Branch ❯ {_RESET}"
-                    f"{_C_LABEL}{before}\033[7m{at_cursor}\033[27m{after}{_RESET}"
+        for idx, option_label in enumerate(base_options):
+            marker = "▸ " if idx == base_selected_idx else "  "
+            row_plain = truncate_display(f"{marker}{option_label}", col_limit)
+            lines.append(
+                style(_C_ACTIVE if idx == base_selected_idx else _C_LABEL, row_plain)
+            )
+        lines.append("")
+        lines.append(
+            style(
+                _C_DIM,
+                truncate_display("↑/↓ select · Enter continue · Esc back", col_limit),
+            )
+        )
+        return lines
+
+    if phase == "other_branch":
+        lines.append(style(_C_TITLE, truncate_display("Select base branch", col_limit)))
+        if chosen_label:
+            lines.append(
+                style(_C_MAUVE, truncate_display(f"Target: {chosen_label}", col_limit))
+            )
+        lines.append("")
+        lines.append(
+            _render_input_line(
+                "Filter",
+                other_query,
+                other_cursor_pos,
+                "type to filter branches",
+                ansi=ansi,
+                col_limit=col_limit,
+            )
+        )
+        lines.append("")
+        if other_branches:
+            visible_limit = max(3, max_rows - 8)
+            total = len(other_branches)
+            sel = max(0, min(total - 1, other_selected_idx))
+            half = visible_limit // 2
+            start = max(0, min(sel - half, max(0, total - visible_limit)))
+            end = min(total, start + visible_limit)
+            for idx in range(start, end):
+                marker = "▸ " if idx == sel else "  "
+                row_plain = truncate_display(
+                    f"{marker}{other_branches[idx]}", col_limit
                 )
-            else:
-                prompt_line = f"Branch ❯ {before}[{at_cursor}]{after}"
+                lines.append(style(_C_ACTIVE if idx == sel else _C_LABEL, row_plain))
         else:
-            if ansi:
-                prompt_line = f"{_C_ACTIVE}Branch ❯ {_RESET}{_C_DIM}feature/my-branch{_RESET}"
-            else:
-                prompt_line = "Branch ❯ feature/my-branch"
-        lines.append(prompt_line if ansi else truncate_display(prompt_line, col_limit))
+            lines.append(style(_C_DIM, truncate_display("No matching branches", col_limit)))
+        lines.append("")
+        lines.append(
+            style(
+                _C_DIM,
+                truncate_display(
+                    "Type to filter · ↑/↓ select · Enter continue · Esc back", col_limit
+                ),
+            )
+        )
+        return lines
+
+    if phase == "input":
+        lines.append(style(_C_TITLE, truncate_display("New branch name", col_limit)))
+        if chosen_label:
+            lines.append(
+                style(_C_MAUVE, truncate_display(f"Target: {chosen_label}", col_limit))
+            )
+        if base_label:
+            lines.append(
+                style(_C_MAUVE, truncate_display(f"Base: {base_label}", col_limit))
+            )
+        lines.append("")
+        lines.append(
+            _render_input_line(
+                "Branch",
+                branch_text,
+                cursor_pos,
+                "feature/my-branch",
+                ansi=ansi,
+                col_limit=col_limit,
+            )
+        )
         if inline_error:
             lines.append(style(_C_ERROR, truncate_display(inline_error, col_limit)))
         lines.append("")
@@ -631,6 +842,18 @@ def main(args: list[str]) -> dict[str, str] | None:
             self.worktrees: list[Worktree] = []
             self.labels: list[str] = []
             self.selected_idx = 0
+            self.current_worktree: Worktree | None = None
+            self.base_options: list[BaseOption] = []
+            self.base_selected_idx = 0
+            self.chosen_base_ref = ""
+            self.chosen_base_sync = True
+            self.chosen_base_label = ""
+            self.input_prev_phase = "base"
+            self.all_branches: list[str] = []
+            self.filtered_branches: list[str] = []
+            self.other_query = ""
+            self.other_cursor_pos = 0
+            self.other_selected_idx = 0
             self.branch_text = ""
             self.cursor_pos = 0
             self.inline_error = ""
@@ -649,6 +872,25 @@ def main(args: list[str]) -> dict[str, str] | None:
                     self.labels,
                 ) = discover_worktrees(cwd)
                 self.selected_idx = default_selection_index(occupied_flags)
+                self.current_worktree = next(
+                    (
+                        wt
+                        for wt in self.worktrees
+                        if os.path.abspath(wt.path) == os.path.abspath(self.current_path)
+                    ),
+                    None,
+                )
+                head_short_sha = ""
+                if self.current_worktree is None or self.current_worktree.branch is None:
+                    try:
+                        head_short_sha = run_git(
+                            ["-C", self.current_path, "rev-parse", "--short", "HEAD"]
+                        ).strip()
+                    except WorktreeError:
+                        head_short_sha = ""
+                self.base_options = build_base_options(
+                    self.current_worktree, head_short_sha
+                )
             except WorktreeError as exc:
                 self.phase = "message"
                 self.message_text = str(exc)
@@ -671,32 +913,29 @@ def main(args: list[str]) -> dict[str, str] | None:
         def draw(self) -> None:
             cols = self.screen_size.cols
             rows = self.screen_size.rows
-            plain_lines = render_worktree_panel(
-                phase=self.phase,
-                labels=self.labels,
-                selected_idx=self.selected_idx,
-                branch_text=self.branch_text,
-                cursor_pos=self.cursor_pos,
-                inline_error=self.inline_error,
-                status_text=self.status_text,
-                message_text=self.message_text,
-                message_kind=self.message_kind,
-                max_cols=max(20, cols - 4),
-                ansi=False,
-            )
-            styled_lines = render_worktree_panel(
-                phase=self.phase,
-                labels=self.labels,
-                selected_idx=self.selected_idx,
-                branch_text=self.branch_text,
-                cursor_pos=self.cursor_pos,
-                inline_error=self.inline_error,
-                status_text=self.status_text,
-                message_text=self.message_text,
-                message_kind=self.message_kind,
-                max_cols=max(20, cols - 4),
-                ansi=True,
-            )
+            base_labels = [opt.label for opt in self.base_options]
+            panel_kwargs: dict[str, Any] = {
+                "phase": self.phase,
+                "labels": self.labels,
+                "selected_idx": self.selected_idx,
+                "base_options": base_labels,
+                "base_selected_idx": self.base_selected_idx,
+                "base_label": self.chosen_base_label,
+                "other_branches": self.filtered_branches,
+                "other_selected_idx": self.other_selected_idx,
+                "other_query": self.other_query,
+                "other_cursor_pos": self.other_cursor_pos,
+                "branch_text": self.branch_text,
+                "cursor_pos": self.cursor_pos,
+                "inline_error": self.inline_error,
+                "status_text": self.status_text,
+                "message_text": self.message_text,
+                "message_kind": self.message_kind,
+                "max_cols": max(20, cols - 4),
+                "max_rows": rows,
+            }
+            plain_lines = render_worktree_panel(**panel_kwargs, ansi=False)
+            styled_lines = render_worktree_panel(**panel_kwargs, ansi=True)
             block_w = max((visible_len(ln) for ln in plain_lines), default=0)
             start_row = max(0, (rows - len(styled_lines)) // 2)
             start_col = max(0, (cols - block_w) // 2)
@@ -707,33 +946,109 @@ def main(args: list[str]) -> dict[str, str] | None:
                 self.cmd.set_cursor_position(start_col, start_row + offset)
                 self.write(styled)
 
+        def _edit_field(self, field: str, cursor_field: str, new_text: str, new_cursor: int) -> None:
+            setattr(self, field, new_text)
+            setattr(self, cursor_field, new_cursor)
+            if field == "other_query":
+                self.filtered_branches = filter_branches(self.all_branches, new_text)
+                if self.filtered_branches:
+                    self.other_selected_idx = max(
+                        0, min(self.other_selected_idx, len(self.filtered_branches) - 1)
+                    )
+                else:
+                    self.other_selected_idx = 0
+            else:
+                self.inline_error = ""
+            self.draw()
+
         def _insert_text(self, raw_text: str) -> None:
             cleaned = raw_text.replace("\r", "").replace("\n", "")
             if not cleaned:
                 return
-            self.branch_text = (
-                self.branch_text[: self.cursor_pos]
-                + cleaned
-                + self.branch_text[self.cursor_pos :]
+            field, cursor_field = (
+                ("other_query", "other_cursor_pos")
+                if self.phase == "other_branch"
+                else ("branch_text", "cursor_pos")
             )
-            self.cursor_pos += len(cleaned)
-            self.inline_error = ""
-            self.draw()
+            text = getattr(self, field)
+            pos = getattr(self, cursor_field)
+            self._edit_field(
+                field,
+                cursor_field,
+                text[:pos] + cleaned + text[pos:],
+                pos + len(cleaned),
+            )
 
-        def _delete_prev_word(self) -> None:
-            if self.cursor_pos == 0:
+        def _delete_prev_word(self, field: str, cursor_field: str) -> None:
+            pos = getattr(self, cursor_field)
+            if pos == 0:
                 return
-            left = self.branch_text[: self.cursor_pos]
-            right = self.branch_text[self.cursor_pos :]
+            text = getattr(self, field)
+            left = text[:pos]
+            right = text[pos:]
             trimmed = left.rstrip()
             cut = trimmed.rfind(" ")
             slash_cut = trimmed.rfind("/")
             idx = max(cut, slash_cut)
             new_left = "" if idx < 0 else trimmed[: idx + 1]
-            self.branch_text = new_left + right
-            self.cursor_pos = len(new_left)
-            self.inline_error = ""
-            self.draw()
+            self._edit_field(field, cursor_field, new_left + right, len(new_left))
+
+        def _handle_text_key(
+            self, key_event: Any, field: str, cursor_field: str
+        ) -> bool:
+            text = getattr(self, field)
+            pos = getattr(self, cursor_field)
+            if key_event.key == "BACKSPACE":
+                if pos > 0:
+                    self._edit_field(
+                        field, cursor_field, text[: pos - 1] + text[pos:], pos - 1
+                    )
+                return True
+            if key_event.key in ("DELETE", "KP_DELETE"):
+                if pos < len(text):
+                    self._edit_field(
+                        field, cursor_field, text[:pos] + text[pos + 1 :], pos
+                    )
+                return True
+            if key_event.key in ("LEFT", "KP_LEFT"):
+                if pos > 0:
+                    setattr(self, cursor_field, pos - 1)
+                    self.draw()
+                return True
+            if key_event.key in ("RIGHT", "KP_RIGHT"):
+                if pos < len(text):
+                    setattr(self, cursor_field, pos + 1)
+                    self.draw()
+                return True
+            if key_event.key == "HOME" or key_event.matches("ctrl+a"):
+                if pos != 0:
+                    setattr(self, cursor_field, 0)
+                    self.draw()
+                return True
+            if key_event.key == "END" or key_event.matches("ctrl+e"):
+                if pos != len(text):
+                    setattr(self, cursor_field, len(text))
+                    self.draw()
+                return True
+            if key_event.matches("ctrl+u"):
+                self._edit_field(field, cursor_field, text[pos:], 0)
+                return True
+            if key_event.matches("ctrl+w"):
+                self._delete_prev_word(field, cursor_field)
+                return True
+            if (
+                key_event.text
+                and not (
+                    key_event.ctrl
+                    or key_event.alt
+                    or key_event.super
+                    or key_event.hyper
+                    or key_event.meta
+                )
+            ):
+                self._insert_text(key_event.text)
+                return True
+            return False
 
         def _start_worker(self, target: Worktree, branch_name: str) -> None:
             self.phase = "running"
@@ -785,6 +1100,8 @@ def main(args: list[str]) -> dict[str, str] | None:
                         target,
                         branch_name,
                         path_env,
+                        base_ref=self.chosen_base_ref,
+                        sync_base=self.chosen_base_sync,
                         on_status=on_status,
                     )
                 except WorktreeError as exc:
@@ -797,7 +1114,7 @@ def main(args: list[str]) -> dict[str, str] | None:
             threading.Thread(target=worker, daemon=True).start()
 
         def on_text(self, text: str, in_bracketed_paste: bool = False) -> None:
-            if self.phase == "input":
+            if self.phase in ("input", "other_branch"):
                 self._insert_text(text)
 
         def on_key_event(
@@ -831,15 +1148,99 @@ def main(args: list[str]) -> dict[str, str] | None:
                     self.selected_idx = (self.selected_idx + 1) % len(self.labels)
                     self.draw()
                 elif key_event.key in ("ENTER", "KP_ENTER"):
-                    self.inline_error = ""
-                    self.phase = "input"
+                    self.base_selected_idx = 0
+                    self.phase = "base"
                     self.draw()
+                return
+
+            if self.phase == "base":
+                if key_event.key == "ESCAPE":
+                    self.phase = "select"
+                    self.draw()
+                elif (
+                    key_event.key in ("UP", "KP_UP")
+                    or key_event.matches("shift+tab")
+                    or key_event.text == "k"
+                ):
+                    self.base_selected_idx = (self.base_selected_idx - 1) % len(
+                        self.base_options
+                    )
+                    self.draw()
+                elif (
+                    key_event.key in ("DOWN", "KP_DOWN", "TAB")
+                    or key_event.text == "j"
+                ):
+                    self.base_selected_idx = (self.base_selected_idx + 1) % len(
+                        self.base_options
+                    )
+                    self.draw()
+                elif key_event.key in ("ENTER", "KP_ENTER"):
+                    opt = self.base_options[self.base_selected_idx]
+                    if opt.kind == "other":
+                        if not self.all_branches:
+                            try:
+                                self.all_branches = list_available_branches(
+                                    self.current_path
+                                )
+                            except WorktreeError as exc:
+                                self.phase = "message"
+                                self.message_kind = "error"
+                                self.message_text = str(exc)
+                                self.draw()
+                                return
+                        self.other_query = ""
+                        self.other_cursor_pos = 0
+                        self.other_selected_idx = 0
+                        self.filtered_branches = list(self.all_branches)
+                        self.phase = "other_branch"
+                        self.draw()
+                    else:
+                        self.chosen_base_ref = opt.ref
+                        self.chosen_base_sync = opt.kind == "main"
+                        self.chosen_base_label = opt.label
+                        self.input_prev_phase = "base"
+                        self.inline_error = ""
+                        self.phase = "input"
+                        self.draw()
+                return
+
+            if self.phase == "other_branch":
+                if key_event.key == "ESCAPE":
+                    self.phase = "base"
+                    self.draw()
+                    return
+                if key_event.key in ("UP", "KP_UP") or key_event.matches("shift+tab"):
+                    if self.filtered_branches:
+                        self.other_selected_idx = (
+                            self.other_selected_idx - 1
+                        ) % len(self.filtered_branches)
+                        self.draw()
+                    return
+                if key_event.key in ("DOWN", "KP_DOWN", "TAB"):
+                    if self.filtered_branches:
+                        self.other_selected_idx = (
+                            self.other_selected_idx + 1
+                        ) % len(self.filtered_branches)
+                        self.draw()
+                    return
+                if key_event.key in ("ENTER", "KP_ENTER"):
+                    if self.filtered_branches:
+                        branch = self.filtered_branches[self.other_selected_idx]
+                        self.chosen_base_ref = branch
+                        self.chosen_base_sync = False
+                        self.chosen_base_label = branch
+                        self.input_prev_phase = "other_branch"
+                        self.inline_error = ""
+                        self.phase = "input"
+                        self.draw()
+                    return
+                self._handle_text_key(key_event, "other_query", "other_cursor_pos")
                 return
 
             if self.phase == "input":
                 if key_event.key == "ESCAPE":
                     self.inline_error = ""
-                    self.phase = "select"
+                    self.phase = self.input_prev_phase
                     self.draw()
                     return
                 if key_event.key in ("ENTER", "KP_ENTER"):
@@ -852,65 +1253,7 @@ def main(args: list[str]) -> dict[str, str] | None:
                     target = self.worktrees[self.selected_idx]
                     self._start_worker(target, branch_name)
                     return
-                if key_event.key == "BACKSPACE":
-                    if self.cursor_pos > 0:
-                        self.branch_text = (
-                            self.branch_text[: self.cursor_pos - 1]
-                            + self.branch_text[self.cursor_pos :]
-                        )
-                        self.cursor_pos -= 1
-                        self.inline_error = ""
-                        self.draw()
-                    return
-                if key_event.key in ("DELETE", "KP_DELETE"):
-                    if self.cursor_pos < len(self.branch_text):
-                        self.branch_text = (
-                            self.branch_text[: self.cursor_pos]
-                            + self.branch_text[self.cursor_pos + 1 :]
-                        )
-                        self.inline_error = ""
-                        self.draw()
-                    return
-                if key_event.key in ("LEFT", "KP_LEFT"):
-                    if self.cursor_pos > 0:
-                        self.cursor_pos -= 1
-                        self.draw()
-                    return
-                if key_event.key in ("RIGHT", "KP_RIGHT"):
-                    if self.cursor_pos < len(self.branch_text):
-                        self.cursor_pos += 1
-                        self.draw()
-                    return
-                if key_event.key == "HOME" or key_event.matches("ctrl+a"):
-                    if self.cursor_pos != 0:
-                        self.cursor_pos = 0
-                        self.draw()
-                    return
-                if key_event.key == "END" or key_event.matches("ctrl+e"):
-                    if self.cursor_pos != len(self.branch_text):
-                        self.cursor_pos = len(self.branch_text)
-                        self.draw()
-                    return
-                if key_event.matches("ctrl+u"):
-                    self.branch_text = self.branch_text[self.cursor_pos :]
-                    self.cursor_pos = 0
-                    self.inline_error = ""
-                    self.draw()
-                    return
-                if key_event.matches("ctrl+w"):
-                    self._delete_prev_word()
-                    return
-                if (
-                    key_event.text
-                    and not (
-                        key_event.ctrl
-                        or key_event.alt
-                        or key_event.super
-                        or key_event.hyper
-                        or key_event.meta
-                    )
-                ):
-                    self._insert_text(key_event.text)
+                self._handle_text_key(key_event, "branch_text", "cursor_pos")
                 return
 
             if self.phase == "running":

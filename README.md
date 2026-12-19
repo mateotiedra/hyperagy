@@ -37,7 +37,7 @@
 - **Live session switcher** — Press `Ctrl+Space` from anywhere in Kitty to jump straight to any active `agy` (or `omp`) session, sorted by `waiting → working → idle` (with pinned sessions first and marked `📌`).
 - **Session pinning & Resume overlay (`/pin`, `/unpin`, `Alt+K`, `Alt+R`)** — Pin or unpin the active (or a target) session at the top of the resume list via `/pin [id]` / `/unpin [id]` (intercepted instantaneously at zero LLM cost by a `PreInvocation` hook) or `Alt+K`, view the `📌` badge in the status line and `Ctrl+Space` switcher, and press `Alt+R` to open a searchable Dark-Sakura Resume overlay (`Pinned` / `Recent`) to resume in place or open in a new Kitty tab (`Alt+Enter`).
 - **Automatic Kitty tab titles** — Kitty tabs automatically track the active `agy` conversation subject while preserving manual tab renames.
-- **Parallel Git worktree launcher** — Press `Alt+W` in `agy` to open a Kitty overlay listing sibling Git worktrees with live `agy`/`omp` occupancy indicators, synchronize `main` with `origin/main`, create a new branch, and launch `agy` in a new Kitty tab (or switch the current worktree in place).
+- **Parallel Git worktree launcher** — Press `Alt+W` in `agy` to open a Kitty overlay listing sibling Git worktrees with live `agy`/`omp` occupancy indicators, choose a base branch (current branch, `main` synced with `origin/main`, or any other branch), create a new branch, and launch `agy` in a new Kitty tab (or switch the current worktree in place).
 - **Zero interference outside `agy`** — Every shortcut checks the foreground process and passes the original key through untouched in `zsh`, `vim`, `tmux`, or when an `agy` overlay is already open.
 
 ---

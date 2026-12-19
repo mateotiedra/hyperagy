@@ -1642,6 +1642,94 @@ class TestAgyWorktreeShortcut(unittest.TestCase):
             ],
         )
 
+    def test_run_agy_worktree_defers_launch_with_add_timer_when_available(self) -> None:
+        import sys
+        import types
+
+        scheduled: list[tuple[object, float, bool]] = []
+        fake_kitty = types.ModuleType("kitty")
+        fake_fast = types.ModuleType("kitty.fast_data_types")
+
+        def add_timer(cb, interval, repeats):
+            scheduled.append((cb, interval, repeats))
+            return 1
+
+        fake_fast.add_timer = add_timer
+        fake_kitty.fast_data_types = fake_fast
+
+        class DummyChild:
+            foreground_processes = [{"pid": 123456, "cmdline": ["agy"], "cwd": "/repo/main"}]
+
+        class DummyWindow:
+            id = 88
+            destroyed = False
+            cwd_of_child = "/repo/main"
+            child = DummyChild()
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return (
+                    "──────────────────────────────────────────────────────────────────────────────────────\n"
+                    ">\n"
+                    "──────────────────────────────────────────────────────────────────────────────────────\n"
+                )
+
+        class DummyOverlay:
+            id = 906
+            destroyed = False
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+                self.launch_calls: list[tuple[str, ...]] = []
+                self.callbacks: list[object] = []
+
+            def run_kitten_with_metadata(self, _kitten, args, custom_callback=None, **_kwargs):
+                self.callbacks.append(custom_callback)
+                return DummyOverlay()
+
+            def launch(self, *args: str) -> None:
+                self.launch_calls.append(args)
+
+        boss = DummyBoss()
+        win = DummyWindow()
+        with (
+            patch.dict(sys.modules, {"kitty": fake_kitty, "kitty.fast_data_types": fake_fast}),
+            patch.object(app_shortcut, "_read_proc_env_var", return_value="/agy/bin:/usr/bin"),
+        ):
+            app_shortcut._run_agy_worktree(boss, win, {"agy"}, "alt+w")
+            cb = boss.callbacks[-1]
+            cb(
+                {
+                    "action": "launch",
+                    "cwd": "/repo/wt-0",
+                    "branch": "feat/c",
+                    "path_env": "/agy/bin:/usr/bin",
+                    "agy_bin": "/agy/bin/agy",
+                },
+                win.id,
+                boss,
+            )
+
+        self.assertEqual(boss.launch_calls, [])
+        self.assertEqual(len(scheduled), 1)
+        timer_cb, interval, repeats = scheduled[0]
+        self.assertEqual(interval, 0.0)
+        self.assertFalse(repeats)
+        timer_cb(1)
+        self.assertEqual(
+            boss.launch_calls,
+            [
+                (
+                    "--type=tab",
+                    f"--source-window=id:{win.id}",
+                    "--cwd=/repo/wt-0",
+                    "--env=PATH=/agy/bin:/usr/bin",
+                    "--",
+                    "/agy/bin/agy",
+                )
+            ],
+        )
+
 
 class TestAgyOverlayShortcut(unittest.TestCase):
     def test_foreground_app_pid_and_build_overlay_launch_args(self) -> None:
