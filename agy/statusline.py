@@ -898,6 +898,17 @@ def main() -> None:
 
     lines = [p for p in (line2, line1) if p]
 
+    # When running inside a CAO-managed terminal, emit the native agy footer hint
+    # so cli-agent-orchestrator's antigravity_cli provider can track IDLE/PROCESSING.
+    if os.environ.get("CAO_TERMINAL_ID"):
+        agent_state = str(payload.get("agent_state") or "idle")
+        if payload.get("tool_confirmation_pending") or agent_state == "reviewing":
+            pass
+        elif agent_state in ("working", "tool_use", "thinking", "planning"):
+            lines.append(f"{C_MUTED}esc to cancel{RESET}")
+        else:
+            lines.append(f"{C_MUTED}? for shortcuts{RESET}")
+
     sys.stdout.write("\n".join(lines) + "\n")
 
 
