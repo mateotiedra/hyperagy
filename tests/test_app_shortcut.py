@@ -523,14 +523,14 @@ class TestAgyStatusAndEffort(unittest.TestCase):
         )
 
     def test_model_cycling(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini Helium", "Orchestrator"]
+        models = ["Gemini Neon", "Gemini Helium", "Orchestrator"]
         self.assertEqual(list(app_shortcut._DEFAULT_MODEL_CYCLE), models)
         self.assertEqual(model_overlay._DEFAULT_MODELS, models)
-        self.assertEqual(app_shortcut._next_model("Gemini 4 Neon", models), "Gemini Helium")
+        self.assertEqual(app_shortcut._next_model("Gemini Neon", models), "Gemini Helium")
         self.assertEqual(app_shortcut._next_model("Gemini Helium", models), "Orchestrator")
-        self.assertEqual(app_shortcut._next_model("Orchestrator", models), "Gemini 4 Neon")
-        self.assertEqual(app_shortcut._next_model("Orchestrator (Neon)", models), "Gemini 4 Neon")
-        self.assertEqual(app_shortcut._next_model("Claude Opus 5.5", models), "Gemini 4 Neon")
+        self.assertEqual(app_shortcut._next_model("Orchestrator", models), "Gemini Neon")
+        self.assertEqual(app_shortcut._next_model("Orchestrator (Neon)", models), "Gemini Neon")
+        self.assertEqual(app_shortcut._next_model("Claude Opus 5.5", models), "Gemini Neon")
 
     def test_manual_stash_toggle(self) -> None:
         # 1. Stash non-empty draft
@@ -677,9 +677,9 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             "──────────────────────────────────────────────────────────────────────────────────────\n"
             ">\n"
             "──────────────────────────────────────────────────────────────────────────────────────\n"
-            "[default]  ─7%──────────────────────|──────────────────────1M─  Gemini 4 Neon (medium)\n"
+            "[default]  ─7%──────────────────────|──────────────────────1M─  Gemini Neon (medium)\n"
         )
-        models = ["Gemini 4 Neon", "Gemini Helium", "Orchestrator"]
+        models = ["Gemini Neon", "Gemini Helium", "Orchestrator"]
 
         fast_data_types = types.ModuleType("kitty.fast_data_types")
         fast_data_types.add_timer = lambda *_args, **_kwargs: 1
@@ -696,11 +696,11 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             patch.dict(sys.modules, {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}),
             patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
         ):
-            # 1st press on Gemini 4 Neon -> opens overlay preselecting Gemini Helium (index 1)
+            # 1st press on Gemini Neon -> opens overlay preselecting Gemini Helium (index 1)
             app_shortcut._run_agy_cycle_model(boss, win, {"agy"}, "ctrl+p", models)
             self.assertEqual(
                 boss.calls,
-                [("model_overlay.py", ["Gemini 4 Neon|Gemini Helium|Orchestrator", "1"])],
+                [("model_overlay.py", ["Gemini Neon|Gemini Helium|Orchestrator", "1"])],
             )
 
             # Pressing Ctrl+P while overlay is open forwards ctrl+p to overlay
@@ -712,10 +712,10 @@ class TestAgyStatusAndEffort(unittest.TestCase):
             cb(None, win.id, boss)
             self.assertEqual(win.written, [])
 
-            # Choosing current model (Gemini 4 Neon) writes nothing
+            # Choosing current model (Gemini Neon) writes nothing
             app_shortcut._run_agy_cycle_model(boss, win, {"agy"}, "ctrl+p", models)
             cb2 = boss.callbacks[-1]
-            cb2({"model": "Gemini 4 Neon"}, win.id, boss)
+            cb2({"model": "Gemini Neon"}, win.id, boss)
             self.assertEqual(win.written, [])
 
             # Confirming Orchestrator opens /model picker via _apply_model_selection
@@ -1536,18 +1536,18 @@ class TestEffortOverlayRendering(unittest.TestCase):
 
 class TestModelOverlayRendering(unittest.TestCase):
     def test_full_line_and_ansi_stripping(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini Helium", "Orchestrator"]
+        models = ["Gemini Neon", "Gemini Helium", "Orchestrator"]
         plain = model_overlay.render_model_line(models, 1, ansi=False)
         self.assertEqual(
             plain,
-            "Model    ○ Gemini 4 Neon   ◉ Gemini Helium   ○ Orchestrator",
+            "Model    ○ Gemini Neon   ◉ Gemini Helium   ○ Orchestrator",
         )
         styled = model_overlay.render_model_line(models, 1, ansi=True)
         self.assertIn("\033[", styled)
         self.assertEqual(statusline.ANSI_RE.sub("", styled), plain)
 
     def test_compact_fallback_when_narrow(self) -> None:
-        models = ["Gemini 4 Neon", "Gemini Helium", "Orchestrator"]
+        models = ["Gemini Neon", "Gemini Helium", "Orchestrator"]
         plain = model_overlay.render_model_line(models, 1, ansi=False, max_cols=40)
         self.assertEqual(plain, "Model    ◂  ◉ Gemini Helium  ▸  (2/3)")
         styled = model_overlay.render_model_line(models, 1, ansi=True, max_cols=40)

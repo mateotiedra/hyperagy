@@ -12,7 +12,7 @@ _C_EMPTY = "\033[38;2;125;107;132m"
 _RESET = "\033[0m"
 
 _DEFAULT_MODELS = [
-    "Gemini 4 Neon",
+    "Gemini Neon",
     "Gemini Helium",
     "Orchestrator",
 ]
