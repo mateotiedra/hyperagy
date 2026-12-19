@@ -3162,5 +3162,248 @@ class TestSessionOnlyEffortSwitch(unittest.TestCase):
         self.assertEqual(standalone, "Gemini 4 Neon (medium)")
 
 
+class TestAgySendWithModelShortcut(unittest.TestCase):
+    def _make_screen(
+        self,
+        prompt_lines: list[str],
+        status: str = "[default]  Gemini Neon (high)",
+    ) -> str:
+        top = "─" * 40
+        body = (
+            [f"> {line}" if idx == 0 else f"  {line}" for idx, line in enumerate(prompt_lines)]
+            if prompt_lines
+            else ["> "]
+        )
+        return "\n".join([top, *body, top, status])
+
+    def _kitty_stubs(self, timers: dict[int, object], next_id: list[int]) -> dict[str, object]:
+        fast_mod = types.ModuleType("kitty.fast_data_types")
+
+        def add_timer(cb: object, interval: float, repeats: bool) -> int:
+            tid = next_id[0]
+            next_id[0] += 1
+            timers[tid] = cb
+            return tid
+
+        def remove_timer(tid: int) -> None:
+            timers.pop(tid, None)
+
+        fast_mod.add_timer = add_timer
+        fast_mod.remove_timer = remove_timer
+        kitty_mod = types.ModuleType("kitty")
+        kitty_mod.fast_data_types = fast_mod
+        return {"kitty": kitty_mod, "kitty.fast_data_types": fast_mod}
+
+    def _make_window_and_boss(self, screen: str) -> tuple[object, object]:
+        class DummyWindow:
+            def __init__(self, initial: str) -> None:
+                self.id = 77
+                self.destroyed = False
+                self.screen = initial
+                self.written: list[str] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screen
+
+            def write_to_child(self, text: str) -> None:
+                self.written.append(text)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        boss = DummyBoss()
+        win = DummyWindow(screen)
+        boss.window_id_map[win.id] = win
+        return win, boss
+
+    def _tick_all(self, timers: dict[int, object]) -> None:
+        for tid, cb in list(timers.items()):
+            if tid in timers:
+                cb(tid)
+
+    def test_forwards_fallback_when_prompt_hidden(self) -> None:
+        win, boss = self._make_window_and_boss("no prompt visible")
+        with patch.object(app_shortcut, "_matches_foreground_app", return_value=True):
+            app_shortcut._run_agy_send_with_model(
+                boss, win, {"agy"}, "alt+c", "Gemini Helium", "medium", "commit all"
+            )
+        self.assertEqual(win.keys, ["alt+c"])
+        self.assertEqual(win.written, [])
+
+    def test_sends_immediately_when_model_and_effort_already_match(self) -> None:
+        win, boss = self._make_window_and_boss(
+            self._make_screen([], status="[default]  Gemini Helium (medium)")
+        )
+        timers: dict[int, object] = {}
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers, [1])),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+        ):
+            app_shortcut._run_agy_send_with_model(
+                boss, win, {"agy"}, "alt+c", "Gemini Helium", "medium", "commit all"
+            )
+        self.assertEqual(win.written, ["commit all"])
+        self.assertEqual(win.keys, ["enter"])
+        self.assertEqual(timers, {})
+
+    def test_sets_effort_then_sends_when_only_effort_differs(self) -> None:
+        win, boss = self._make_window_and_boss(
+            self._make_screen([], status="[default]  Gemini Helium (high)")
+        )
+        timers: dict[int, object] = {}
+        now = [10.0]
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers, [1])),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut, "_acquire_settings_effort_lease", return_value="lease-1"),
+            patch.object(app_shortcut, "_schedule_settings_restore"),
+            patch.object(app_shortcut, "_foreground_app_pid", return_value=1234),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            app_shortcut._run_agy_send_with_model(
+                boss, win, {"agy"}, "alt+c", "Gemini Helium", "medium", "commit all"
+            )
+            self.assertEqual(win.written, ["/effort medium"])
+            now[0] = 10.6
+            self._tick_all(timers)
+
+        self.assertEqual(win.written, ["/effort medium", "commit all"])
+        self.assertEqual(win.keys, ["enter", "enter"])
+
+    def test_chains_model_effort_send_and_preserves_draft(self) -> None:
+        draft = "wip note"
+        win, boss = self._make_window_and_boss(
+            self._make_screen([draft], status="[default]  Gemini Neon (high)")
+        )
+        timers: dict[int, object] = {}
+        now = [20.0]
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers, [1])),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut, "_acquire_settings_effort_lease", return_value="lease-2"),
+            patch.object(app_shortcut, "_schedule_settings_restore"),
+            patch.object(app_shortcut, "_foreground_app_pid", return_value=1234),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            app_shortcut._run_agy_send_with_model(
+                boss, win, {"agy"}, "alt+c", "Gemini Helium", "medium", "commit all"
+            )
+            # Prompt clears -> sends /model
+            win.screen = self._make_screen([], status="[default]  Gemini Neon (high)")
+            now[0] = 20.1
+            self._tick_all(timers)
+            self.assertEqual(win.written, ["/model"])
+
+            # Picker opens -> writes Gemini Helium
+            win.screen = "Switch Model\n  Search:\n> Gemini Neon\n"
+            now[0] = 20.2
+            self._tick_all(timers)
+            self.assertEqual(win.written, ["/model", "Gemini Helium"])
+
+            # Filter matches -> presses enter
+            win.screen = "Switch Model\n  Search: Gemini Helium\n> Gemini Helium (high)\n"
+            now[0] = 20.3
+            self._tick_all(timers)
+            self.assertEqual(win.keys[-1], "enter")
+
+            # Prompt returns -> chains directly to /effort medium WITHOUT pasting draft yet
+            win.screen = self._make_screen([], status="[default]  Gemini Helium (high)")
+            now[0] = 20.4
+            self._tick_all(timers)
+            self.assertEqual(win.written, ["/model", "Gemini Helium", "/effort medium"])
+            self.assertEqual(win.pasted, [])
+
+            # Effort grace elapses -> sends commit all WITHOUT pasting draft yet
+            now[0] = 21.0
+            self._tick_all(timers)
+            self.assertEqual(
+                win.written, ["/model", "Gemini Helium", "/effort medium", "commit all"]
+            )
+            self.assertEqual(win.pasted, [])
+
+            # commit all grace elapses -> restores draft once
+            now[0] = 21.6
+            self._tick_all(timers)
+            self.assertEqual(win.pasted, [draft])
+            self.assertNotIn(win.id, getattr(boss, "_app_shortcut_stashes", {}))
+
+    def test_aborts_chain_when_model_not_found(self) -> None:
+        win, boss = self._make_window_and_boss(
+            self._make_screen([], status="[default]  Gemini Neon (high)")
+        )
+        timers: dict[int, object] = {}
+        now = [30.0]
+        no_match = (
+            "Switch Model\n"
+            "  Search: Gemini Helium\n"
+            '  No models match "Gemini Helium"\n'
+            "Keyboard: esc Clear search\n"
+        )
+        cleared_picker = "Switch Model\n  Search:\n> Gemini Neon\n"
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers, [1])),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            app_shortcut._run_agy_send_with_model(
+                boss, win, {"agy"}, "alt+c", "Gemini Helium", "medium", "commit all"
+            )
+            win.screen = "Switch Model\n  Search:\n> Gemini Neon\n"
+            now[0] = 30.1
+            self._tick_all(timers)
+
+            win.screen = no_match
+            now[0] = 30.2
+            self._tick_all(timers)
+            now[0] = 31.5
+            self._tick_all(timers)
+
+            win.screen = cleared_picker
+            now[0] = 31.6
+            self._tick_all(timers)
+
+            win.screen = self._make_screen([], status="[default]  Gemini Neon (high)")
+            now[0] = 31.7
+            self._tick_all(timers)
+
+        self.assertNotIn("/effort medium", win.written)
+        self.assertNotIn("commit all", win.written)
+
+    def test_handle_result_parses_pipe_payload(self) -> None:
+        win, boss = self._make_window_and_boss(
+            self._make_screen([], status="[default]  Gemini Helium (medium)")
+        )
+        with (
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut, "_run_agy_send_with_model") as mock_run,
+        ):
+            app_shortcut.handle_result(
+                [
+                    "app_shortcut.py",
+                    "agy",
+                    "alt+c",
+                    "agy-send-with-model",
+                    "Gemini",
+                    "Helium|medium|commit",
+                    "all",
+                ],
+                "",
+                win.id,
+                boss,
+            )
+        mock_run.assert_called_once_with(
+            boss, win, {"agy"}, "alt+c", "Gemini Helium", "medium", "commit all"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

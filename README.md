@@ -56,6 +56,7 @@
 | **`Alt + W`** | Open Git worktree picker & launch `agy` on a synced branch | Normal `Alt+W` *(e.g., `omp`'s own `Alt+W` extension)* |
 | **`Alt + K`** | Toggle pin (`📌`) on the active `agy` session | Normal `Alt+K` |
 | **`Alt + R`** | Open Kitty Resume overlay (pinned sessions first) | Normal `Alt+R` |
+| **`Alt + C`** | Switch to `Gemini Helium (medium)` and send `commit all` | Normal `Alt+C` |
 | **`Ctrl + Space`** | Open Kitty overlay switcher for all live sessions | Same (global Kitty overlay) |
 
 ---
@@ -125,6 +126,7 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 | `cmd` | Inject payload + `Enter` directly | `map alt+u kitten app_shortcut.py agy alt+u cmd /usage` |
 | `agy-mode` | Step `Shift+Tab` to target mode (or toggle back if already active) | `map ctrl+shift+p kitten app_shortcut.py agy ctrl+shift+p agy-mode plan` |
 | `agy-cycle-model` | Open Kitty model picker overlay and apply selected model (`\|`-separated) via `/model` (with draft stash) | `map ctrl+p kitten app_shortcut.py agy ctrl+p agy-cycle-model Gemini Neon\|Gemini Helium\|Orchestrator` |
+| `agy-send-with-model` | Switch to `<model>\|<effort>\|<message>` (skipping `/model` or `/effort` if already active) and send `<message>` | `map alt+c kitten app_shortcut.py agy alt+c agy-send-with-model Gemini Helium\|medium\|commit all` |
 | `agy-cycle-effort` | Open Kitty effort slider overlay and apply selected level to the current session only via `/effort` or Orchestrator `/model` (restoring `settings.json`, with draft stash) | `map shift+tab kitten app_shortcut.py agy shift+tab agy-cycle-effort` |
 | `agy-stash` | Toggle-stash current prompt draft (stash, unstash, or swap) | `map alt+x kitten app_shortcut.py agy alt+x agy-stash` |
 | `agy-worktree` | Open Git worktree picker overlay, sync `main`, create branch, and launch `agy` in a new Kitty tab | `map alt+w kitten app_shortcut.py agy alt+w agy-worktree` |

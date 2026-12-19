@@ -16,6 +16,8 @@ Arguments:
                                           (stashing and restoring any draft prompt text)
                     - `agy-cycle-model`:  cycle agy's active model through a `|`-separated list
                                           via `/model` picker search (stashing & restoring draft)
+                    - `agy-send-with-model`: switch agy to `<model>|<effort>|<message>` (skipping
+                                          `/model` or `/effort` if already active) and send `<message>`
                     - `agy-stash`:        toggle-stash the current agy prompt draft (stash & clear,
                                           unstash on next press, or swap if both are non-empty)
                     - `agy-worktree`:     open the Kitty Git worktree picker overlay to switch or
@@ -946,6 +948,14 @@ def _cancel_stash(boss: Any, window_id: int) -> str:
             cleanup()
 
 
+def _handoff_stash(boss: Any, window_id: int) -> str:
+    """Cancel the active stash timer but keep its pending draft for the next chained step."""
+    pending = _cancel_stash(boss, window_id)
+    if pending:
+        _boss_store(boss, "_app_shortcut_stashes")[window_id] = (None, pending)
+    return pending
+
+
 def _cancel_effort_restore_timer(
     boss: Any,
     window_id: int,
@@ -1068,6 +1078,7 @@ def _run_stash_cmd(
     on_cmd_sent: Any = None,
     on_abort: Any = None,
     on_complete: Any = None,
+    restore_draft: bool = True,
 ) -> None:
     from kitty.fast_data_types import add_timer
 
@@ -1082,7 +1093,7 @@ def _run_stash_cmd(
     inherited_draft = _cancel_stash(boss, window_id)
     effective_draft = inherited_draft or draft
 
-    watch_without_draft = False
+    watch_without_draft = on_complete is not None
     grace_s = _INSTANT_CMD_GRACE_S
     if (
         cmd_text.strip() == "/model"
@@ -1190,20 +1201,34 @@ def _run_stash_cmd(
             if not vis:
                 state["phase"] = "waiting_return"
             elif now - state["cmd_sent_at"] >= grace_s and not cur_text:
-                if effective_draft:
-                    w.paste_text(effective_draft)
                 if on_complete is not None:
+                    if restore_draft:
+                        if effective_draft:
+                            w.paste_text(effective_draft)
+                        _cancel_stash(boss, window_id)
+                    else:
+                        _handoff_stash(boss, window_id)
                     on_complete()
-                _cancel_stash(boss, window_id)
+                else:
+                    if effective_draft:
+                        w.paste_text(effective_draft)
+                    _cancel_stash(boss, window_id)
             return
 
         if phase == "waiting_return":
             if vis:
-                if effective_draft and not cur_text:
-                    w.paste_text(effective_draft)
                 if on_complete is not None:
+                    if restore_draft:
+                        if effective_draft and not cur_text:
+                            w.paste_text(effective_draft)
+                        _cancel_stash(boss, window_id)
+                    else:
+                        _handoff_stash(boss, window_id)
                     on_complete()
-                _cancel_stash(boss, window_id)
+                else:
+                    if effective_draft and not cur_text:
+                        w.paste_text(effective_draft)
+                    _cancel_stash(boss, window_id)
 
     timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
     _boss_store(boss, "_app_shortcut_stashes")[window_id] = (timer_id, effective_draft)
@@ -1290,6 +1315,8 @@ def _apply_standalone_effort(
     *,
     settings_path: Path | None = None,
     effort_dir: Path | None = None,
+    on_complete: Any = None,
+    restore_draft: bool = True,
 ) -> None:
     visible, _, _ = _read_agy_prompt(window)
     if not visible:
@@ -1340,6 +1367,8 @@ def _apply_standalone_effort(
         before_cmd_send=before_cmd_send,
         on_cmd_sent=on_cmd_sent,
         on_abort=on_abort,
+        on_complete=on_complete,
+        restore_draft=restore_draft,
     )
 
 
@@ -1861,7 +1890,13 @@ def _next_model(current_model: str, models: list[str]) -> str:
 
 
 def _apply_model_selection(
-    boss: Any, window: Any, apps: set[str], target_model: str
+    boss: Any,
+    window: Any,
+    apps: set[str],
+    target_model: str,
+    *,
+    on_complete: Any = None,
+    restore_draft: bool = True,
 ) -> None:
     from kitty.fast_data_types import add_timer
 
@@ -1896,6 +1931,7 @@ def _apply_model_selection(
         "filter_sent_at": 0.0,
         "close_sent_at": 0.0,
         "close_escapes": 0,
+        "selected": False,
         **_init_clear_state(draft, now),
     }
 
@@ -1947,6 +1983,7 @@ def _apply_model_selection(
         if phase == "waiting_filter":
             if search_re.search(scr) and row_re.search(scr):
                 w.send_key("enter")
+                state["selected"] = True
                 state["phase"] = "waiting_return"
             elif tick_now - state["filter_sent_at"] >= _MODEL_FILTER_WAIT_S:
                 _begin_picker_close(w, state, tick_now)
@@ -1960,9 +1997,18 @@ def _apply_model_selection(
 
         if phase == "waiting_return":
             if vis:
-                if effective_draft and not cur_text:
-                    w.paste_text(effective_draft)
-                _cancel_stash(boss, window_id)
+                if on_complete is not None and state["selected"]:
+                    if restore_draft:
+                        if effective_draft and not cur_text:
+                            w.paste_text(effective_draft)
+                        _cancel_stash(boss, window_id)
+                    else:
+                        _handoff_stash(boss, window_id)
+                    on_complete()
+                else:
+                    if effective_draft and not cur_text:
+                        w.paste_text(effective_draft)
+                    _cancel_stash(boss, window_id)
 
     timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
     _boss_store(boss, "_app_shortcut_stashes")[window_id] = (timer_id, effective_draft)
@@ -2030,6 +2076,85 @@ def _run_agy_cycle_model(
     )
     if overlay_win is not None:
         overlays[window_id] = overlay_win.id
+
+
+def _run_agy_send_with_model(
+    boss: Any,
+    window: Any,
+    apps: set[str],
+    fallback_key: str,
+    target_model: str,
+    target_effort: str,
+    message: str,
+) -> None:
+    screen_text = window.as_text()
+    visible, _, _ = _parse_agy_prompt(screen_text)
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    status = _parse_agy_status(screen_text)
+    current_model = status.get("model", "")
+    current_effort = status.get("effort", "").strip().lower()
+    window_id = window.id
+    now = time.monotonic()
+    cached = _boss_store(boss, "_app_shortcut_model_cache").get(window_id)
+    if cached is not None:
+        cached_model, cached_at = cached
+        if now - cached_at <= _MODEL_OPTIMISTIC_TTL_S:
+            current_model = cached_model
+
+    need_model = _match_model_in_list(current_model, [target_model]) is None
+    normalized_effort = target_effort.strip().lower()
+    need_effort = (
+        bool(normalized_effort)
+        and not _is_orchestrator_model(target_model)
+        and (need_model or current_effort != normalized_effort)
+    )
+
+    def _send_message() -> None:
+        w = boss.window_id_map.get(window_id)
+        if w is None or w.destroyed or not _matches_foreground_app(w, apps):
+            _cancel_stash(boss, window_id)
+            return
+        _run_stash_cmd(boss, w, apps, fallback_key, message)
+
+    def _apply_effort_then_send() -> None:
+        w = boss.window_id_map.get(window_id)
+        if w is None or w.destroyed or not _matches_foreground_app(w, apps):
+            _cancel_stash(boss, window_id)
+            return
+        if need_effort:
+            _apply_standalone_effort(
+                boss,
+                w,
+                apps,
+                fallback_key,
+                normalized_effort,
+                on_complete=_send_message,
+                restore_draft=False,
+            )
+        else:
+            _send_message()
+
+    if need_model:
+        def _after_model() -> None:
+            _boss_store(boss, "_app_shortcut_model_cache")[window_id] = (
+                target_model,
+                time.monotonic(),
+            )
+            _apply_effort_then_send()
+
+        _apply_model_selection(
+            boss,
+            window,
+            apps,
+            target_model,
+            on_complete=_after_model,
+            restore_draft=False,
+        )
+    else:
+        _apply_effort_then_send()
 
 
 def _run_agy_stash(
@@ -2425,6 +2550,12 @@ def handle_result(
         if not models:
             models = list(_DEFAULT_MODEL_CYCLE)
         _run_agy_cycle_model(boss, window, apps, fallback_key, models)
+    elif mode == "agy-send-with-model" and payload:
+        parts = [p.strip() for p in " ".join(payload).split("|")]
+        if len(parts) >= 3 and parts[0] and parts[2]:
+            _run_agy_send_with_model(
+                boss, window, apps, fallback_key, parts[0], parts[1], "|".join(parts[2:])
+            )
     elif mode == "agy-stash":
         _run_agy_stash(boss, window, apps, fallback_key)
     elif mode == "agy-worktree":
