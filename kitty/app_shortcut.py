@@ -340,6 +340,47 @@ def _next_effort(
     return levels[0]
 
 
+def _orchestrator_effort_levels(model_name: str, current_effort: str) -> list[str]:
+    levels = _effort_levels_for_model(model_name, current_effort)
+    if "medium" in levels and "high" in levels and "high/medium" not in levels:
+        levels.insert(levels.index("medium") + 1, "high/medium")
+    return levels
+
+
+def _orchestrator_current_level(
+    planner_effort: str, executor_effort: str, levels: list[str]
+) -> str:
+    p = planner_effort.strip().lower()
+    e = executor_effort.strip().lower()
+    if p == "high" and e == "medium" and "high/medium" in levels:
+        return "high/medium"
+    return p
+
+
+def _next_orchestrator_effort(
+    model_name: str,
+    planner_effort: str,
+    executor_effort: str = "",
+    *,
+    first_press: bool = False,
+) -> str:
+    levels = _orchestrator_effort_levels(model_name, planner_effort)
+    cur = _orchestrator_current_level(planner_effort, executor_effort, levels)
+    if first_press and cur == "high" and "medium" in levels:
+        return "medium"
+    if cur in levels:
+        return levels[(levels.index(cur) + 1) % len(levels)]
+    return levels[0]
+
+
+def _parse_orchestrator_effort_choice(chosen: str) -> tuple[str, str]:
+    val = chosen.strip().lower()
+    if "/" in val:
+        planner_part, executor_part = val.split("/", 1)
+        return planner_part.strip(), executor_part.strip()
+    return val, val
+
+
 def _default_settings_path(settings_path: Path | None = None) -> Path:
     if settings_path is not None:
         return settings_path
@@ -1713,8 +1754,17 @@ def _run_agy_cycle_effort(
             or _read_orchestrator_effort(model_name, role="executor")
         )
 
-    levels = _effort_levels_for_model(model_name, current_effort)
-    initial_target = _next_effort(model_name, current_effort, first_press=True)
+    if is_orch:
+        levels = _orchestrator_effort_levels(model_name, current_effort)
+        initial_target = _next_orchestrator_effort(
+            model_name,
+            current_effort,
+            current_executor_effort,
+            first_press=True,
+        )
+    else:
+        levels = _effort_levels_for_model(model_name, current_effort)
+        initial_target = _next_effort(model_name, current_effort, first_press=True)
     preselected_idx = (
         levels.index(initial_target) if initial_target in levels else 0
     )
@@ -1734,11 +1784,12 @@ def _run_agy_cycle_effort(
         if is_orch:
             planner_model = _orchestrator_role_model(model_name, "planner") or model_name
             executor_model = _orchestrator_role_model(model_name, "executor")
-            planner_target = _clamp_effort_for_model(planner_model, chosen)
+            raw_planner, raw_executor = _parse_orchestrator_effort_choice(chosen)
+            planner_target = _clamp_effort_for_model(planner_model, raw_planner)
             executor_target = (
-                _clamp_effort_for_model(executor_model, chosen)
+                _clamp_effort_for_model(executor_model, raw_executor)
                 if executor_model
-                else chosen
+                else raw_executor
             )
             if (
                 used_optimistic_cache

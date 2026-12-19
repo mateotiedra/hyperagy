@@ -488,16 +488,57 @@ class TestAgyStatusAndEffort(unittest.TestCase):
                 "──────────────────────────────────────────────────────────────────────────────────────\n"
                 ">\n"
                 "──────────────────────────────────────────────────────────────────────────────────────\n"
-                f"[default]  ─7%──────────────────────|──────────────────────1M─  Orchestrator (Neon) ({effort})\n"
+                f"[default]  ─7%──────────────────────|──────────────────────1M─  Orchestrator (Neon/Hydrogen) ({effort})\n"
             )
 
         boss_high = DummyBoss()
-        app_shortcut._run_agy_cycle_effort(boss_high, DummyWindow(make_orch_screen("high")), {"agy"}, "shift+tab")
-        self.assertEqual(boss_high.calls, [("effort_overlay.py", ["low,medium,high,xhigh", "1"])])
+        app_shortcut._run_agy_cycle_effort(boss_high, DummyWindow(make_orch_screen("high/high")), {"agy"}, "shift+tab")
+        self.assertEqual(boss_high.calls, [("effort_overlay.py", ["low,medium,high/medium,high,xhigh", "1"])])
 
         boss_med = DummyBoss()
-        app_shortcut._run_agy_cycle_effort(boss_med, DummyWindow(make_orch_screen("medium")), {"agy"}, "shift+tab")
-        self.assertEqual(boss_med.calls, [("effort_overlay.py", ["low,medium,high,xhigh", "2"])])
+        app_shortcut._run_agy_cycle_effort(boss_med, DummyWindow(make_orch_screen("medium/medium")), {"agy"}, "shift+tab")
+        self.assertEqual(boss_med.calls, [("effort_overlay.py", ["low,medium,high/medium,high,xhigh", "2"])])
+
+        boss_split = DummyBoss()
+        app_shortcut._run_agy_cycle_effort(boss_split, DummyWindow(make_orch_screen("high/medium")), {"agy"}, "shift+tab")
+        self.assertEqual(boss_split.calls, [("effort_overlay.py", ["low,medium,high/medium,high,xhigh", "3"])])
+
+    def test_orchestrator_effort_preset_helpers(self) -> None:
+        self.assertEqual(
+            app_shortcut._orchestrator_effort_levels("Orchestrator (Neon/Hydrogen)", "high"),
+            ["low", "medium", "high/medium", "high", "xhigh"],
+        )
+        self.assertEqual(
+            app_shortcut._orchestrator_effort_levels("Orchestrator (Opus/Sonnet)", "high"),
+            ["low", "medium", "high/medium", "high"],
+        )
+
+        levels_4 = app_shortcut._orchestrator_effort_levels("Orchestrator (Neon/Hydrogen)", "high")
+        self.assertEqual(app_shortcut._orchestrator_current_level("high", "medium", levels_4), "high/medium")
+        self.assertEqual(app_shortcut._orchestrator_current_level("high", "high", levels_4), "high")
+        self.assertEqual(app_shortcut._orchestrator_current_level("medium", "medium", levels_4), "medium")
+
+        self.assertEqual(app_shortcut._parse_orchestrator_effort_choice("high/medium"), ("high", "medium"))
+        self.assertEqual(app_shortcut._parse_orchestrator_effort_choice("HIGH / Medium"), ("high", "medium"))
+        self.assertEqual(app_shortcut._parse_orchestrator_effort_choice("high"), ("high", "high"))
+
+        # 4-tier model
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Neon/Hydrogen)", "low", "low"), "medium")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Neon/Hydrogen)", "medium", "medium"), "high/medium")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Neon/Hydrogen)", "high", "medium"), "high")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Neon/Hydrogen)", "high", "high"), "xhigh")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Neon/Hydrogen)", "xhigh", "xhigh"), "low")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Neon/Hydrogen)", "high", "high", first_press=True), "medium")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Neon/Hydrogen)", "medium", "medium", first_press=True), "high/medium")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Neon/Hydrogen)", "high", "medium", first_press=True), "high")
+
+        # 3-tier model
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Opus/Sonnet)", "medium", "medium"), "high/medium")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Opus/Sonnet)", "high", "medium"), "high")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Opus/Sonnet)", "high", "high"), "low")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Opus/Sonnet)", "high", "high", first_press=True), "medium")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Opus/Sonnet)", "medium", "medium", first_press=True), "high/medium")
+        self.assertEqual(app_shortcut._next_orchestrator_effort("Orchestrator (Opus/Sonnet)", "high", "medium", first_press=True), "high")
 
     def test_orchestrator_statusline_parsing(self) -> None:
         custom_orch = (
@@ -1018,6 +1059,24 @@ class TestAgyStatusAndEffort(unittest.TestCase):
                     boss2, win2, {"agy"}, "shift+tab", "xhigh", executor_target="high"
                 )
 
+            # Split preset 'high/medium' sets Planner 'high' and Executor 'medium'; repeating while cached is a no-op.
+            boss3 = DummyBoss()
+            win3 = DummyWindow(make_orch_screen("Orchestrator (Neon/Hydrogen)", "medium/medium"))
+            boss3.window_id_map[win3.id] = win3
+            app_shortcut._run_agy_cycle_effort(boss3, win3, {"agy"}, "shift+tab")
+            cb4 = boss3.callbacks[-1]
+            with patch.object(app_shortcut, "_apply_orchestrator_effort") as apply_mock:
+                cb4({"effort": "high/medium"}, win3.id, boss3)
+                apply_mock.assert_called_once_with(
+                    boss3, win3, {"agy"}, "shift+tab", "high", executor_target="medium"
+                )
+
+            app_shortcut._run_agy_cycle_effort(boss3, win3, {"agy"}, "shift+tab")
+            cb5 = boss3.callbacks[-1]
+            with patch.object(app_shortcut, "_apply_orchestrator_effort") as apply_mock:
+                cb5({"effort": "high/medium"}, win3.id, boss3)
+                apply_mock.assert_not_called()
+
     def test_apply_orchestrator_effort_waits_past_preliminary_loading_frame(self) -> None:
         class DummyWindow:
             def __init__(self, screens: list[str]) -> None:
@@ -1532,6 +1591,25 @@ class TestEffortOverlayRendering(unittest.TestCase):
             effort_overlay.render_effort_line(levels, 2, ansi=False),
             "Effort    ●━━━━━━━●━━━━━━━◉    high  ",
         )
+
+    def test_5_tier_orchestrator_slider_and_constant_width(self) -> None:
+        levels = ["low", "medium", "high/medium", "high", "xhigh"]
+        expected = [
+            "Effort    ◉───────○───────○───────○───────○    low        ",
+            "Effort    ●━━━━━━━◉───────○───────○───────○    medium     ",
+            "Effort    ●━━━━━━━●━━━━━━━◉───────○───────○    high/medium",
+            "Effort    ●━━━━━━━●━━━━━━━●━━━━━━━◉───────○    high       ",
+            "Effort    ●━━━━━━━●━━━━━━━●━━━━━━━●━━━━━━━◉    xhigh      ",
+        ]
+        widths = set()
+        for idx, exp in enumerate(expected):
+            plain = effort_overlay.render_effort_line(levels, idx, ansi=False)
+            self.assertEqual(plain, exp)
+            widths.add(len(plain))
+            styled = effort_overlay.render_effort_line(levels, idx, ansi=True)
+            self.assertIn("\033[", styled)
+            self.assertEqual(statusline.ANSI_RE.sub("", styled), exp)
+        self.assertEqual(len(widths), 1)
 
 
 class TestModelOverlayRendering(unittest.TestCase):
