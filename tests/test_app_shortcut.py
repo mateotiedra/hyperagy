@@ -3405,5 +3405,95 @@ class TestAgySendWithModelShortcut(unittest.TestCase):
         )
 
 
+class TestPrependCmdShortcut(unittest.TestCase):
+    _make_screen = TestAgySendWithModelShortcut._make_screen
+    _make_window_and_boss = TestAgySendWithModelShortcut._make_window_and_boss
+    _kitty_stubs = TestAgySendWithModelShortcut._kitty_stubs
+    _tick_all = TestAgySendWithModelShortcut._tick_all
+
+    def test_empty_prompt_sends_cmd_directly(self) -> None:
+        win, boss = self._make_window_and_boss(self._make_screen([]))
+        timers: dict[int, object] = {}
+        with patch.dict(sys.modules, self._kitty_stubs(timers, [1])):
+            app_shortcut._run_prepend_cmd(boss, win, {"agy"}, "alt+s", "/compact")
+        self.assertEqual(win.written, ["/compact"])
+        self.assertEqual(win.keys, ["enter"])
+        self.assertEqual(timers, {})
+
+    def test_overlay_forwards_fallback_key(self) -> None:
+        win, boss = self._make_window_and_boss("Switch Model\n> Gemini Neon\n")
+        timers: dict[int, object] = {}
+        with patch.dict(sys.modules, self._kitty_stubs(timers, [1])):
+            app_shortcut._run_prepend_cmd(boss, win, {"agy"}, "alt+s", "/compact")
+        self.assertEqual(win.written, [])
+        self.assertEqual(win.keys, ["alt+s"])
+
+    def test_prepends_cmd_to_single_line_draft(self) -> None:
+        draft = "keep the auth refactoring details"
+        win, boss = self._make_window_and_boss(self._make_screen([draft]))
+        timers: dict[int, object] = {}
+        now = [10.0]
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers, [1])),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            app_shortcut._run_prepend_cmd(boss, win, {"agy"}, "alt+s", "/compact")
+            self.assertEqual(win.pasted, [])
+            win.screen = self._make_screen([])
+            now[0] = 10.1
+            self._tick_all(timers)
+
+        self.assertEqual(win.pasted, [f"/compact {draft}"])
+        self.assertEqual(win.keys[-1], "enter")
+        self.assertEqual(timers, {})
+
+    def test_prepends_cmd_to_multiline_draft(self) -> None:
+        lines = ["keep auth changes", "and db migration notes"]
+        draft = "\n".join(lines)
+        win, boss = self._make_window_and_boss(self._make_screen(lines))
+        timers: dict[int, object] = {}
+        now = [10.0]
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers, [1])),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            app_shortcut._run_prepend_cmd(boss, win, {"agy"}, "alt+s", "/compact")
+            win.screen = self._make_screen([])
+            now[0] = 10.1
+            self._tick_all(timers)
+
+        self.assertEqual(win.pasted, [f"/compact {draft}"])
+        self.assertEqual(win.keys[-1], "enter")
+        self.assertEqual(timers, {})
+
+    def test_does_not_double_prefix_existing_cmd(self) -> None:
+        win, boss = self._make_window_and_boss(
+            self._make_screen(["/compact keep auth changes"])
+        )
+        timers: dict[int, object] = {}
+        with patch.dict(sys.modules, self._kitty_stubs(timers, [1])):
+            app_shortcut._run_prepend_cmd(boss, win, {"agy"}, "alt+s", "/compact")
+        self.assertEqual(win.written, [])
+        self.assertEqual(win.pasted, [])
+        self.assertEqual(win.keys, ["enter"])
+        self.assertEqual(timers, {})
+
+    def test_handle_result_dispatches_prepend_cmd(self) -> None:
+        win, boss = self._make_window_and_boss(self._make_screen([]))
+        with (
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut, "_run_prepend_cmd") as mock_run,
+        ):
+            app_shortcut.handle_result(
+                ["app_shortcut.py", "agy", "alt+s", "prepend-cmd", "/compact"],
+                "",
+                win.id,
+                boss,
+            )
+        mock_run.assert_called_once_with(boss, win, {"agy"}, "alt+s", "/compact")
+
+
 if __name__ == "__main__":
     unittest.main()

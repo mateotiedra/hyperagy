@@ -51,7 +51,7 @@
 | **`Ctrl + P`** | Cycle models (`Neon → Helium → Orchestrator`) *(stashes & restores draft)* | Normal `Ctrl+P` |
 | **`Shift + Tab`** | Cycle thinking level for the current session only (`/effort <next>` or Orchestrator `/model`) *(stashes & restores draft)* | Normal `Shift+Tab` |
 | **`Ctrl + L`** | Run `/clear` *(stashes & restores draft)* | Normal `Ctrl+L` |
-| **`Alt + S`** | Run `/compact` *(stashes & restores draft)* | Normal `Alt+S` |
+| **`Alt + S`** | Run `/compact` *(prepends `/compact ` to existing draft as context)* | Normal `Alt+S` |
 | **`Alt + X`** | Stash / unstash / swap prompt draft | Normal `Alt+X` *(also when prompt & stash are empty)* |
 | **`Alt + W`** | Open Git worktree picker & launch `agy` on a synced branch | Normal `Alt+W` *(e.g., `omp`'s own `Alt+W` extension)* |
 | **`Alt + K`** | Toggle pin (`📌`) on the active `agy` session | Normal `Alt+K` |
@@ -123,6 +123,7 @@ map <shortcut> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 | Mode | Behavior | Example |
 | :--- | :--- | :--- |
 | `stash-cmd` | Stash draft → clear prompt → run payload + `Enter` → restore draft | `map ctrl+m kitten app_shortcut.py agy ctrl+m stash-cmd /model` |
+| `prepend-cmd` | If prompt has text, prepend `<payload> ` and submit; otherwise run payload + `Enter` | `map alt+s kitten app_shortcut.py agy alt+s prepend-cmd /compact` |
 | `cmd` | Inject payload + `Enter` directly | `map alt+u kitten app_shortcut.py agy alt+u cmd /usage` |
 | `agy-mode` | Step `Shift+Tab` to target mode (or toggle back if already active) | `map ctrl+shift+p kitten app_shortcut.py agy ctrl+shift+p agy-mode plan` |
 | `agy-cycle-model` | Open Kitty model picker overlay and apply selected model (`\|`-separated) via `/model` (with draft stash) | `map ctrl+p kitten app_shortcut.py agy ctrl+p agy-cycle-model Gemini Neon\|Gemini Helium\|Orchestrator` |

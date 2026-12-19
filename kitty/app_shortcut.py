@@ -10,6 +10,8 @@ Arguments:
                     - `cmd`:              inject payload text followed by Enter
                     - `stash-cmd`:        stash existing agy prompt text, clear it, run payload + Enter,
                                           and restore the stashed text once the prompt box returns
+                    - `prepend-cmd`:      if prompt has draft text, prepend `<payload> ` to it and
+                                          submit; if prompt is empty, run payload + Enter directly
                     - `agy-mode`:         switch agy to payload mode (e.g. `plan`) via shift+tab steps,
                                           or toggle back to the previous mode if already active
                     - `agy-cycle-effort`: cycle agy's thinking/effort level via `/effort <next>`
@@ -1065,6 +1067,63 @@ def _compute_stash_toggle(draft: str, existing_stash: str) -> tuple[str, str]:
     if draft and existing_stash:
         return draft, existing_stash
     return "", ""
+
+
+def _run_prepend_cmd(
+    boss: Any,
+    window: Any,
+    apps: set[str],
+    fallback_key: str,
+    cmd_text: str,
+) -> None:
+    from kitty.fast_data_types import add_timer
+
+    visible, draft, line_count = _read_agy_prompt(window)
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    cmd = cmd_text.strip()
+    if not cmd:
+        return
+
+    window_id = window.id
+    _cancel_clear_timer(boss, window_id)
+    _cancel_stash(boss, window_id)
+
+    if not draft.strip():
+        window.write_to_child(cmd)
+        window.send_key("enter")
+        return
+
+    # Avoid double-prefixing if the prompt already starts with the same command.
+    if draft == cmd or draft.startswith(f"{cmd} ") or draft.startswith(f"{cmd}\n"):
+        window.send_key("enter")
+        return
+
+    combined = f"{cmd} {draft}"
+    _clear_prompt(window, draft, line_count)
+    state: dict[str, Any] = _init_clear_state(draft, time.monotonic())
+
+    def on_tick(timer_id: int | None) -> None:
+        w = boss.window_id_map.get(window_id)
+        if w is None or w.destroyed or not _matches_foreground_app(w, apps):
+            _cancel_clear_timer(boss, window_id)
+            return
+
+        vis, cur_text, cur_lines = _read_agy_prompt(w)
+        status = _advance_clearing(w, state, vis, cur_text, cur_lines, time.monotonic())
+        if status == "cleared":
+            w.paste_text(combined)
+            w.send_key("enter")
+            _cancel_clear_timer(boss, window_id)
+        elif status == "failed":
+            if vis and not cur_text:
+                w.paste_text(draft)
+            _cancel_clear_timer(boss, window_id)
+
+    timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
+    _boss_store(boss, "_app_shortcut_clear_timers")[window_id] = timer_id
 
 
 def _run_stash_cmd(
@@ -2540,6 +2599,8 @@ def handle_result(
         window.send_key("enter")
     elif mode == "stash-cmd" and payload:
         _run_stash_cmd(boss, window, apps, fallback_key, " ".join(payload))
+    elif mode == "prepend-cmd" and payload:
+        _run_prepend_cmd(boss, window, apps, fallback_key, " ".join(payload))
     elif mode == "agy-mode":
         target_mode = payload[0] if payload else "plan"
         _run_agy_mode(boss, window, apps, fallback_key, target_mode)
