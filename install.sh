@@ -37,7 +37,8 @@ ln -sfn "$REPO_DIR/agy/statusline.py" "$AGY_DIR/statusline.py"
 ln -sfn "$REPO_DIR/agy/session-bridge-hook.py" "$AGY_DIR/session-bridge-hook.py"
 ln -sfn "$REPO_DIR/agy/session_pins.py" "$AGY_DIR/session_pins.py"
 ln -sfn "$REPO_DIR/agy/pin-hook.py" "$AGY_DIR/pin-hook.py"
-chmod +x "$REPO_DIR/agy/statusline.py" "$REPO_DIR/agy/session-bridge-hook.py" "$REPO_DIR/agy/session_pins.py" "$REPO_DIR/agy/pin-hook.py"
+ln -sfn "$REPO_DIR/agy/supervisor.py" "$AGY_DIR/supervisor.py"
+chmod +x "$REPO_DIR/agy/statusline.py" "$REPO_DIR/agy/session-bridge-hook.py" "$REPO_DIR/agy/session_pins.py" "$REPO_DIR/agy/pin-hook.py" "$REPO_DIR/agy/supervisor.py"
 
 # 4. Merge agy hooks config into ~/.gemini/config/hooks.json
 mkdir -p "$GEMINI_CONFIG_DIR"
@@ -68,9 +69,9 @@ os.replace(tmp, dst_path)
 PY
 echo "Merged hyperagy hooks into $GEMINI_CONFIG_DIR/hooks.json"
 
-# 4b. Symlink /pin and /unpin skills into ~/.gemini/config/skills/
+# 4b. Symlink /pin, /unpin, and /supervisor skills into ~/.gemini/config/skills/
 mkdir -p "$GEMINI_CONFIG_DIR/skills"
-for skill_name in pin unpin; do
+for skill_name in pin unpin supervisor; do
     SKILL_TARGET="$GEMINI_CONFIG_DIR/skills/$skill_name"
     if [ -L "$SKILL_TARGET" ]; then
         rm -f "$SKILL_TARGET"
