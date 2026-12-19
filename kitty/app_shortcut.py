@@ -42,12 +42,16 @@ Examples:
 
 from __future__ import annotations
 
+import copy
+import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import stat
 import time
 from typing import Any
 
@@ -66,6 +70,8 @@ _MODE_MAX_STEPS = 5
 
 _EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 _EFFORT_OPTIMISTIC_TTL_S = 2.0
+_SETTINGS_LEASE_TTL_S = 25.0
+_SETTINGS_RESTORE_WAIT_S = 2.0
 
 _DEFAULT_MODEL_CYCLE = (
     "Gemini 4 Neon",
@@ -334,6 +340,347 @@ def _next_effort(
     return levels[0]
 
 
+def _default_settings_path(settings_path: Path | None = None) -> Path:
+    if settings_path is not None:
+        return settings_path
+    override = os.environ.get("HYPERAGY_SETTINGS_PATH", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+
+
+def _default_effort_dir(effort_dir: Path | None = None) -> Path:
+    if effort_dir is not None:
+        return effort_dir
+    override = os.environ.get("HYPERAGY_EFFORT_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".cache" / "hyperagy" / "effort"
+
+
+def _read_proc_info(pid: int) -> tuple[str, str, int, int] | None:
+    """Return (comm, state, ppid, starttime) from /proc/<pid>/stat."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        open_p = raw.find("(")
+        close_p = raw.rfind(")")
+        if open_p < 0 or close_p < 0:
+            return None
+        comm = raw[open_p + 1 : close_p]
+        fields = raw[close_p + 2 :].split()
+        return comm, fields[0], int(fields[1]), int(fields[19])
+    except Exception:
+        return None
+
+
+def _read_proc_starttime(pid: int | None) -> int | None:
+    if pid is None or pid <= 1:
+        return None
+    info = _read_proc_info(pid)
+    return info[3] if info is not None else None
+
+
+def _nudge_agy_statusline(pid: int | None) -> bool:
+    """Send SIGWINCH to a live agy process so it re-runs its statusLine script."""
+    if pid is None or pid <= 1:
+        return False
+    info = _read_proc_info(pid)
+    if info is None or info[0] != "agy" or info[1] in ("Z", "X"):
+        return False
+    try:
+        os.kill(pid, signal.SIGWINCH)
+        return True
+    except Exception:
+        return False
+
+
+def _settings_stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return st.st_ino, st.st_mtime_ns, st.st_size
+    except Exception:
+        return None
+
+
+def _write_json_atomic(
+    path: Path, data: dict[str, Any], *, mode: int | None = None
+) -> None:
+    real = Path(os.path.realpath(path)) if (path.exists() or path.is_symlink()) else path
+    real.parent.mkdir(parents=True, exist_ok=True)
+    tmp = real.with_name(f".{real.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, real)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _prune_expired_leases(leases: Any, now_wall: float) -> dict[str, Any]:
+    if not isinstance(leases, dict):
+        return {}
+    live: dict[str, Any] = {}
+    for lid, entry in leases.items():
+        if not isinstance(lid, str) or not isinstance(entry, dict):
+            continue
+        try:
+            expires_at = float(entry.get("expiresAt", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if expires_at > now_wall:
+            live[lid] = entry
+    return live
+
+
+def _acquire_settings_effort_lease(
+    window_id: int,
+    agy_pid: int | None,
+    *,
+    settings_path: Path | None = None,
+    effort_dir: Path | None = None,
+    now: float | None = None,
+) -> str | None:
+    """Snapshot baseline settings keys under lock and acquire a restore lease."""
+    resolved_settings = _default_settings_path(settings_path)
+    resolved_effort_dir = _default_effort_dir(effort_dir)
+    resolved_effort_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved_effort_dir / ".settings.lock"
+    baseline_path = resolved_effort_dir / ".settings_baseline.json"
+    now_wall = time.time() if now is None else now
+
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            baseline: dict[str, Any] | None = None
+            if baseline_path.exists():
+                try:
+                    loaded = json.loads(baseline_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        baseline = loaded
+                except Exception:
+                    baseline = None
+
+            live_leases = _prune_expired_leases(
+                baseline.get("leases") if baseline else None, now_wall
+            )
+
+            if not live_leases:
+                settings_existed = resolved_settings.exists()
+                cur: dict[str, Any] = {}
+                if settings_existed:
+                    try:
+                        loaded_settings = json.loads(
+                            resolved_settings.read_text(encoding="utf-8")
+                        )
+                    except Exception:
+                        return None
+                    if not isinstance(loaded_settings, dict):
+                        return None
+                    cur = loaded_settings
+
+                baseline = {
+                    "leases": {},
+                    "settingsExisted": settings_existed,
+                    "hadModel": "model" in cur,
+                    "model": copy.deepcopy(cur.get("model")),
+                    "hadOrchestrator": "orchestrator" in cur,
+                    "orchestrator": copy.deepcopy(cur.get("orchestrator")),
+                }
+
+            assert baseline is not None
+            lease_id = f"{os.getpid()}-{window_id}-{time.monotonic_ns()}"
+            live_leases[lease_id] = {
+                "windowId": window_id,
+                "agyPid": agy_pid,
+                "expiresAt": now_wall + _SETTINGS_LEASE_TTL_S,
+            }
+            baseline["leases"] = live_leases
+            _write_json_atomic(baseline_path, baseline)
+            return lease_id
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _release_settings_effort_lease(
+    lease_id: str | None,
+    *,
+    restore: bool = True,
+    settings_path: Path | None = None,
+    effort_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Release a restore lease and restore global settings once no leases remain."""
+    if not lease_id:
+        return None
+    resolved_settings = _default_settings_path(settings_path)
+    resolved_effort_dir = _default_effort_dir(effort_dir)
+    resolved_effort_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved_effort_dir / ".settings.lock"
+    baseline_path = resolved_effort_dir / ".settings_baseline.json"
+    now_wall = time.time() if now is None else now
+
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            observed: dict[str, Any] | None = None
+            orig_mode = 0o600
+            if resolved_settings.exists():
+                try:
+                    real_settings = Path(os.path.realpath(resolved_settings))
+                    orig_mode = stat.S_IMODE(os.stat(real_settings).st_mode)
+                    loaded_settings = json.loads(
+                        real_settings.read_text(encoding="utf-8")
+                    )
+                    if isinstance(loaded_settings, dict):
+                        observed = loaded_settings
+                except Exception:
+                    observed = None
+
+            if not baseline_path.exists():
+                return observed
+            try:
+                baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+            except Exception:
+                baseline = None
+            if not isinstance(baseline, dict):
+                return observed
+
+            leases = _prune_expired_leases(baseline.get("leases"), now_wall)
+            leases.pop(lease_id, None)
+
+            if leases:
+                baseline["leases"] = leases
+                _write_json_atomic(baseline_path, baseline)
+                return observed
+
+            baseline_path.unlink(missing_ok=True)
+            if restore and observed is not None:
+                restored = copy.deepcopy(observed)
+                if baseline.get("hadModel"):
+                    restored["model"] = copy.deepcopy(baseline.get("model"))
+                else:
+                    restored.pop("model", None)
+
+                if baseline.get("hadOrchestrator"):
+                    restored["orchestrator"] = copy.deepcopy(
+                        baseline.get("orchestrator")
+                    )
+                else:
+                    restored.pop("orchestrator", None)
+
+                if not baseline.get("settingsExisted", True) and not restored:
+                    resolved_settings.unlink(missing_ok=True)
+                elif restored != observed:
+                    _write_json_atomic(resolved_settings, restored, mode=orig_mode)
+
+            return observed
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _read_session_effort(
+    agy_pid: int | None,
+    agy_start: int | None = None,
+    *,
+    effort_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    if agy_pid is None or agy_pid <= 1:
+        return None
+    path = _default_effort_dir(effort_dir) / f"{agy_pid}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("pid") != agy_pid:
+        return None
+    stored_start = data.get("startTime")
+    if stored_start is not None and agy_start is not None and stored_start != agy_start:
+        return None
+    return data
+
+
+def _format_model_with_effort(role_model: str, effort: str) -> str:
+    base = _EFFORT_PAREN_RE.sub("", role_model.strip()).strip()
+    base = _EFFORT_SUFFIX_RE.sub("", base).strip()
+    if not base:
+        return ""
+    eff = effort.strip().lower()
+    if not eff:
+        return base
+    label = "XHigh" if eff == "xhigh" else eff.capitalize()
+    return f"{base} ({label})"
+
+
+def _resolve_session_role_string(
+    raw_role: str, target_effort: str
+) -> str:
+    if not raw_role:
+        return ""
+    m = _EFFORT_PAREN_RE.search(raw_role) or _EFFORT_SUFFIX_RE.search(raw_role)
+    if m and m.group(1).lower() == target_effort.lower():
+        return raw_role
+    return _format_model_with_effort(raw_role, target_effort)
+
+
+def _write_session_effort(
+    agy_pid: int,
+    agy_start: int | None,
+    planner_target: str,
+    executor_target: str,
+    *,
+    observed_settings: dict[str, Any] | None = None,
+    settings_path: Path | None = None,
+    effort_dir: Path | None = None,
+    model_name: str = "",
+) -> None:
+    resolved_settings = _default_settings_path(settings_path)
+    resolved_effort_dir = _default_effort_dir(effort_dir)
+    observed_orch = (
+        observed_settings.get("orchestrator")
+        if isinstance(observed_settings, dict)
+        and isinstance(observed_settings.get("orchestrator"), dict)
+        else {}
+    )
+
+    raw_planner = (
+        str(observed_orch.get("planner") or "").strip()
+        or _read_orchestrator_role("planner", resolved_settings)
+        or _orchestrator_role_model(model_name, "planner", resolved_settings)
+    )
+    raw_executor = (
+        str(observed_orch.get("executor") or "").strip()
+        or _read_orchestrator_role("executor", resolved_settings)
+        or _orchestrator_role_model(model_name, "executor", resolved_settings)
+    )
+
+    planner_str = _resolve_session_role_string(raw_planner, planner_target)
+    executor_str = _resolve_session_role_string(raw_executor, executor_target)
+
+    payload: dict[str, Any] = {
+        "pid": agy_pid,
+        "planner": planner_str,
+        "executor": executor_str,
+        "plannerEffort": planner_target.strip().lower(),
+        "executorEffort": executor_target.strip().lower(),
+    }
+    if agy_start is not None:
+        payload["startTime"] = agy_start
+    _write_json_atomic(resolved_effort_dir / f"{agy_pid}.json", payload)
+
+
+def _clear_session_effort(
+    agy_pid: int | None, *, effort_dir: Path | None = None
+) -> None:
+    if agy_pid is None or agy_pid <= 1:
+        return
+    path = _default_effort_dir(effort_dir) / f"{agy_pid}.json"
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _is_orchestrator_model(model_name: str) -> bool:
     return model_name.strip().lower().startswith("orchestrator")
 
@@ -342,7 +689,7 @@ def _read_orchestrator_role(
     role: str, settings_path: Path | None = None
 ) -> str:
     """Return configured model string for an Orchestrator role from agy settings."""
-    path = settings_path or (Path.home() / ".gemini" / "antigravity-cli" / "settings.json")
+    path = _default_settings_path(settings_path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return str((data.get("orchestrator") or {}).get(role) or "").strip()
@@ -458,7 +805,7 @@ def _effort_step_direction(current_effort: str, target_effort: str) -> str | Non
 
 def _default_agent_mode() -> str:
     try:
-        settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+        settings_path = _default_settings_path()
         data = json.loads(settings_path.read_text(encoding="utf-8"))
         mode = str(data.get("agentMode") or "").strip().lower()
         if mode in ("accept-edits", "auto", "default"):
@@ -542,14 +889,102 @@ def _cancel_stash(boss: Any, window_id: int) -> str:
     """Cancel any active stash watcher and return its pending draft (if any)."""
     from kitty.fast_data_types import remove_timer
 
+    cleanups = _boss_store(boss, "_app_shortcut_stash_cleanups")
+    cleanup = cleanups.pop(window_id, None)
     stashes = _boss_store(boss, "_app_shortcut_stashes")
     entry = stashes.pop(window_id, None)
-    if entry is None:
+    try:
+        if entry is not None:
+            timer_id, pending_draft = entry
+            if timer_id is not None:
+                remove_timer(timer_id)
+            return pending_draft
         return ""
-    timer_id, pending_draft = entry
+    finally:
+        if cleanup is not None:
+            cleanup()
+
+
+def _cancel_effort_restore_timer(
+    boss: Any,
+    window_id: int,
+    *,
+    release_lease: bool = True,
+    restore: bool = True,
+) -> None:
+    from kitty.fast_data_types import remove_timer
+
+    timers = _boss_store(boss, "_app_shortcut_effort_restore_timers")
+    entry = timers.pop(window_id, None)
+    if entry is None:
+        return
+    timer_id, lease_id, _on_restored, settings_path, effort_dir = entry
     if timer_id is not None:
         remove_timer(timer_id)
-    return pending_draft
+    if release_lease and lease_id:
+        _release_settings_effort_lease(
+            lease_id,
+            restore=restore,
+            settings_path=settings_path,
+            effort_dir=effort_dir,
+        )
+
+
+def _schedule_settings_restore(
+    boss: Any,
+    window_id: int,
+    lease_id: str | None,
+    pre_write_sig: tuple[int, int, int] | None,
+    *,
+    on_restored: Any = None,
+    settings_path: Path | None = None,
+    effort_dir: Path | None = None,
+    timeout_s: float = _SETTINGS_RESTORE_WAIT_S,
+) -> None:
+    resolved_settings = _default_settings_path(settings_path)
+    resolved_effort_dir = _default_effort_dir(effort_dir)
+
+    if _settings_stat_sig(resolved_settings) != pre_write_sig:
+        observed = _release_settings_effort_lease(
+            lease_id,
+            restore=True,
+            settings_path=resolved_settings,
+            effort_dir=resolved_effort_dir,
+        )
+        if on_restored is not None:
+            on_restored(observed)
+        return
+
+    from kitty.fast_data_types import add_timer, remove_timer
+
+    started_at = time.monotonic()
+    timers = _boss_store(boss, "_app_shortcut_effort_restore_timers")
+
+    def on_tick(timer_id: int | None) -> None:
+        sig_changed = _settings_stat_sig(resolved_settings) != pre_write_sig
+        timed_out = time.monotonic() - started_at >= timeout_s
+        if not sig_changed and not timed_out:
+            return
+        timers.pop(window_id, None)
+        if timer_id is not None:
+            remove_timer(timer_id)
+        observed = _release_settings_effort_lease(
+            lease_id,
+            restore=True,
+            settings_path=resolved_settings,
+            effort_dir=resolved_effort_dir,
+        )
+        if on_restored is not None:
+            on_restored(observed)
+
+    timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
+    timers[window_id] = (
+        timer_id,
+        lease_id,
+        on_restored,
+        resolved_settings,
+        resolved_effort_dir,
+    )
 
 
 def _cancel_mode_timer(boss: Any, window_id: int) -> None:
@@ -582,12 +1017,23 @@ def _compute_stash_toggle(draft: str, existing_stash: str) -> tuple[str, str]:
 
 
 def _run_stash_cmd(
-    boss: Any, window: Any, apps: set[str], fallback_key: str, cmd_text: str
+    boss: Any,
+    window: Any,
+    apps: set[str],
+    fallback_key: str,
+    cmd_text: str,
+    *,
+    before_cmd_send: Any = None,
+    on_cmd_sent: Any = None,
+    on_abort: Any = None,
+    on_complete: Any = None,
 ) -> None:
     from kitty.fast_data_types import add_timer
 
     visible, draft, line_count = _read_agy_prompt(window)
     if not visible:
+        if on_abort is not None:
+            on_abort()
         window.send_key(fallback_key)
         return
 
@@ -595,29 +1041,76 @@ def _run_stash_cmd(
     inherited_draft = _cancel_stash(boss, window_id)
     effective_draft = inherited_draft or draft
 
+    watch_without_draft = False
+    grace_s = _INSTANT_CMD_GRACE_S
+    if (
+        cmd_text.strip() == "/model"
+        and before_cmd_send is None
+        and on_cmd_sent is None
+        and on_complete is None
+    ):
+        agy_pid = _foreground_app_pid(window, apps)
+        agy_start = _read_proc_starttime(agy_pid)
+        if agy_pid is not None and _read_session_effort(agy_pid, agy_start) is not None:
+            resolved_settings = _default_settings_path()
+            pre_sig_holder: list[tuple[int, int, int] | None] = [None]
+
+            def _capture_model_sig() -> None:
+                pre_sig_holder[0] = _settings_stat_sig(resolved_settings)
+
+            def _clear_on_model_change() -> None:
+                if _settings_stat_sig(resolved_settings) != pre_sig_holder[0]:
+                    _clear_session_effort(agy_pid)
+                    _nudge_agy_statusline(agy_pid)
+
+            before_cmd_send = _capture_model_sig
+            on_complete = _clear_on_model_change
+            watch_without_draft = True
+            grace_s = _MODEL_PICKER_WAIT_S
+
     if not effective_draft:
+        if before_cmd_send is not None:
+            before_cmd_send()
         window.write_to_child(cmd_text)
         window.send_key("enter")
-        return
+        if on_cmd_sent is not None:
+            on_cmd_sent()
+        if not watch_without_draft:
+            return
 
     now = time.monotonic()
-    if draft:
+    if effective_draft and draft:
         _clear_prompt(window, draft, line_count)
         initial_phase = "clearing"
+        cmd_sent = False
         cmd_sent_at = 0.0
-    else:
+    elif effective_draft:
         # Prompt is already empty from an in-flight stash; inject immediately and preserve draft.
+        if before_cmd_send is not None:
+            before_cmd_send()
         window.write_to_child(cmd_text)
         window.send_key("enter")
+        cmd_sent = True
+        if on_cmd_sent is not None:
+            on_cmd_sent()
         initial_phase = "waiting_overlay"
+        cmd_sent_at = now
+    else:
+        initial_phase = "waiting_overlay"
+        cmd_sent = True
         cmd_sent_at = now
 
     state: dict[str, Any] = {
         "phase": initial_phase,
         "started_at": now,
+        "cmd_sent": cmd_sent,
         "cmd_sent_at": cmd_sent_at,
-        **_init_clear_state(draft, now),
+        **_init_clear_state(draft if effective_draft else "", now),
     }
+
+    def _cleanup() -> None:
+        if not state["cmd_sent"] and on_abort is not None:
+            on_abort()
 
     def on_tick(timer_id: int | None) -> None:
         w = boss.window_id_map.get(window_id)
@@ -637,8 +1130,13 @@ def _run_stash_cmd(
         if phase == "clearing":
             status = _advance_clearing(w, state, vis, cur_text, cur_lines, now)
             if status == "cleared":
+                if before_cmd_send is not None:
+                    before_cmd_send()
                 w.write_to_child(cmd_text)
                 w.send_key("enter")
+                state["cmd_sent"] = True
+                if on_cmd_sent is not None:
+                    on_cmd_sent()
                 state["phase"] = "waiting_overlay"
                 state["cmd_sent_at"] = now
             elif status == "failed":
@@ -650,19 +1148,25 @@ def _run_stash_cmd(
         if phase == "waiting_overlay":
             if not vis:
                 state["phase"] = "waiting_return"
-            elif now - state["cmd_sent_at"] >= _INSTANT_CMD_GRACE_S and not cur_text:
-                w.paste_text(effective_draft)
+            elif now - state["cmd_sent_at"] >= grace_s and not cur_text:
+                if effective_draft:
+                    w.paste_text(effective_draft)
+                if on_complete is not None:
+                    on_complete()
                 _cancel_stash(boss, window_id)
             return
 
         if phase == "waiting_return":
             if vis:
-                if not cur_text:
+                if effective_draft and not cur_text:
                     w.paste_text(effective_draft)
+                if on_complete is not None:
+                    on_complete()
                 _cancel_stash(boss, window_id)
 
     timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
     _boss_store(boss, "_app_shortcut_stashes")[window_id] = (timer_id, effective_draft)
+    _boss_store(boss, "_app_shortcut_stash_cleanups")[window_id] = _cleanup
 
 
 def _run_agy_mode(
@@ -736,6 +1240,68 @@ def _run_agy_mode(
     _boss_store(boss, "_app_shortcut_mode_timers")[window_id] = timer_id
 
 
+def _apply_standalone_effort(
+    boss: Any,
+    window: Any,
+    apps: set[str],
+    fallback_key: str,
+    chosen: str,
+    *,
+    settings_path: Path | None = None,
+    effort_dir: Path | None = None,
+) -> None:
+    visible, _, _ = _read_agy_prompt(window)
+    if not visible:
+        window.send_key(fallback_key)
+        return
+
+    window_id = window.id
+    resolved_settings = _default_settings_path(settings_path)
+    resolved_effort_dir = _default_effort_dir(effort_dir)
+    agy_pid = _foreground_app_pid(window, apps)
+    lease_id = _acquire_settings_effort_lease(
+        window_id,
+        agy_pid,
+        settings_path=resolved_settings,
+        effort_dir=resolved_effort_dir,
+    )
+    _cancel_effort_restore_timer(boss, window_id, release_lease=True, restore=False)
+
+    pre_sig_holder: list[tuple[int, int, int] | None] = [None]
+
+    def before_cmd_send() -> None:
+        pre_sig_holder[0] = _settings_stat_sig(resolved_settings)
+
+    def on_cmd_sent() -> None:
+        _schedule_settings_restore(
+            boss,
+            window_id,
+            lease_id,
+            pre_sig_holder[0],
+            settings_path=resolved_settings,
+            effort_dir=resolved_effort_dir,
+        )
+
+    def on_abort() -> None:
+        _release_settings_effort_lease(
+            lease_id,
+            restore=True,
+            settings_path=resolved_settings,
+            effort_dir=resolved_effort_dir,
+        )
+
+    _run_stash_cmd(
+        boss,
+        window,
+        apps,
+        fallback_key,
+        f"/effort {chosen}",
+        before_cmd_send=before_cmd_send,
+        on_cmd_sent=on_cmd_sent,
+        on_abort=on_abort,
+    )
+
+
 def _apply_orchestrator_effort(
     boss: Any,
     window: Any,
@@ -743,6 +1309,10 @@ def _apply_orchestrator_effort(
     fallback_key: str,
     target_effort: str,
     executor_target: str | None = None,
+    *,
+    settings_path: Path | None = None,
+    effort_dir: Path | None = None,
+    model_name: str = "",
 ) -> None:
     from kitty.fast_data_types import add_timer
 
@@ -752,7 +1322,18 @@ def _apply_orchestrator_effort(
 
     exec_target = executor_target or target_effort
     window_id = window.id
+    resolved_settings = _default_settings_path(settings_path)
+    resolved_effort_dir = _default_effort_dir(effort_dir)
+    agy_pid = _foreground_app_pid(window, apps)
+    agy_start = _read_proc_starttime(agy_pid)
+    lease_id = _acquire_settings_effort_lease(
+        window_id,
+        agy_pid,
+        settings_path=resolved_settings,
+        effort_dir=resolved_effort_dir,
+    )
     inherited_draft = _cancel_stash(boss, window_id)
+    _cancel_effort_restore_timer(boss, window_id, release_lease=True, restore=False)
     effective_draft = inherited_draft or draft
     now = time.monotonic()
 
@@ -785,8 +1366,20 @@ def _apply_orchestrator_effort(
         "left_planner_effort": False,
         "close_sent_at": 0.0,
         "close_escapes": 0,
+        "committed": False,
+        "pre_commit_sig": None,
+        "lease_handed_off": False,
         **_init_clear_state(draft, now),
     }
+
+    def _cleanup() -> None:
+        if not state["lease_handed_off"]:
+            _release_settings_effort_lease(
+                lease_id,
+                restore=True,
+                settings_path=resolved_settings,
+                effort_dir=resolved_effort_dir,
+            )
 
     def start_executor_or_commit(w: Any, scr: str, tick_now: float) -> None:
         if "Executor" in scr:
@@ -797,8 +1390,7 @@ def _apply_orchestrator_effort(
             state["left_planner_effort"] = _parse_focused_planner_effort(scr) is None
             state["focus_sent_at"] = tick_now
         else:
-            w.send_key("enter")
-            state["phase"] = "waiting_return"
+            commit_picker(w, scr, tick_now)
 
     def begin_stepping_or_done(
         w: Any,
@@ -856,6 +1448,8 @@ def _apply_orchestrator_effort(
                 on_done(w, scr, tick_now)
 
     def commit_picker(w: Any, _scr: str, _tick_now: float) -> None:
+        state["pre_commit_sig"] = _settings_stat_sig(resolved_settings)
+        state["committed"] = True
         w.send_key("enter")
         state["phase"] = "waiting_return"
 
@@ -1019,10 +1613,36 @@ def _apply_orchestrator_effort(
             if vis:
                 if effective_draft and not cur_text:
                     w.paste_text(effective_draft)
+                if state["committed"]:
+                    def _on_orch_restored(observed: dict[str, Any] | None) -> None:
+                        if agy_pid is not None:
+                            _write_session_effort(
+                                agy_pid,
+                                agy_start,
+                                target_effort,
+                                exec_target,
+                                observed_settings=observed,
+                                settings_path=resolved_settings,
+                                effort_dir=resolved_effort_dir,
+                                model_name=model_name,
+                            )
+                            _nudge_agy_statusline(agy_pid)
+
+                    state["lease_handed_off"] = True
+                    _schedule_settings_restore(
+                        boss,
+                        window_id,
+                        lease_id,
+                        state["pre_commit_sig"],
+                        on_restored=_on_orch_restored,
+                        settings_path=resolved_settings,
+                        effort_dir=resolved_effort_dir,
+                    )
                 _cancel_stash(boss, window_id)
 
     timer_id = add_timer(on_tick, _POLL_INTERVAL_S, True)
     _boss_store(boss, "_app_shortcut_stashes")[window_id] = (timer_id, effective_draft)
+    _boss_store(boss, "_app_shortcut_stash_cleanups")[window_id] = _cleanup
 
 
 def _run_agy_cycle_effort(
@@ -1055,6 +1675,10 @@ def _run_agy_cycle_effort(
         _run_stash_cmd(boss, window, apps, fallback_key, "/effort")
         return
 
+    agy_pid = _foreground_app_pid(window, apps)
+    agy_start = _read_proc_starttime(agy_pid)
+    session_effort = _read_session_effort(agy_pid, agy_start) if is_orch else None
+
     now = time.monotonic()
     optimistic = _boss_store(boss, "_app_shortcut_effort_cache")
     cached = optimistic.get(window_id)
@@ -1074,13 +1698,18 @@ def _run_agy_cycle_effort(
             used_optimistic_cache = True
     if not current_effort:
         current_effort = (
-            (screen_effort or _read_orchestrator_effort(model_name))
+            (
+                screen_effort
+                or str((session_effort or {}).get("plannerEffort") or "").strip().lower()
+                or _read_orchestrator_effort(model_name)
+            )
             if is_orch
             else screen_effort
         )
     if is_orch and not current_executor_effort:
         current_executor_effort = (
             screen_executor_effort
+            or str((session_effort or {}).get("executorEffort") or "").strip().lower()
             or _read_orchestrator_effort(model_name, role="executor")
         )
 
@@ -1140,7 +1769,7 @@ def _run_agy_cycle_effort(
                 "",
                 time.monotonic(),
             )
-            _run_stash_cmd(b, w, apps, fallback_key, f"/effort {chosen}")
+            _apply_standalone_effort(b, w, apps, fallback_key, chosen)
 
     def on_overlay_removed(target_wid: int, b: Any) -> None:
         _boss_store(b, "_app_shortcut_effort_overlays").pop(target_wid, None)
@@ -1446,7 +2075,9 @@ def _foreground_app_context(window: Any, apps: set[str]) -> tuple[str, str]:
 
 def _foreground_app_pid(window: Any, apps: set[str]) -> int | None:
     """Return the PID of the first matching foreground process in `window`, or None."""
-    for proc in window.child.foreground_processes:
+    child = getattr(window, "child", None)
+    procs = getattr(child, "foreground_processes", None) or ()
+    for proc in procs:
         cmdline = proc.get("cmdline") or []
         if not (cmdline and os.path.basename(cmdline[0]) in apps):
             continue

@@ -29,6 +29,9 @@ SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
 BADGES_DIR = Path(
     os.environ.get("HYPERAGY_BADGES_DIR") or (Path.home() / ".cache" / "hyperagy" / "badges")
 )
+EFFORT_DIR = Path(
+    os.environ.get("HYPERAGY_EFFORT_DIR") or (Path.home() / ".cache" / "hyperagy" / "effort")
+)
 SETTINGS_PATH = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
 _EFFORT_PAREN_RE = re.compile(r"\((none|minimal|low|medium|high|xhigh|max)\)\s*$", re.I)
 _EFFORT_SUFFIX_RE = re.compile(r"-(none|minimal|low|medium|high|xhigh|max)$", re.I)
@@ -665,25 +668,70 @@ def read_orchestrator_effort(model_name: str, settings_path: Path | None = None)
     return _extract_effort(read_orchestrator_planner(settings_path)) or "high"
 
 
-def format_model(model: dict[str, Any] | None, *, settings_path: Path | None = None) -> str:
+def read_session_effort(
+    agy_pid: int,
+    agy_start: int | None,
+    effort_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Read optional per-PID Orchestrator effort override from `<effort_dir>/<agy_pid>.json`."""
+    if agy_pid <= 1:
+        return None
+    path = (effort_dir or EFFORT_DIR) / f"{agy_pid}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("pid") != agy_pid:
+        return None
+    stored_start = data.get("startTime")
+    if stored_start is not None and agy_start is not None and stored_start != agy_start:
+        return None
+    return data
+
+
+def format_model(
+    model: dict[str, Any] | None,
+    *,
+    settings_path: Path | None = None,
+    agy_pid: int | None = None,
+    agy_start: int | None = None,
+    effort_dir: Path | None = None,
+) -> str:
     if not model:
         return ""
     name = str(model.get("display_name") or model.get("id") or "")
     effort = str(model.get("effort") or "").lower()
     if name.lower().startswith("orchestrator"):
-        planner = read_orchestrator_role("planner", settings_path)
-        executor = read_orchestrator_role("executor", settings_path)
+        override = (
+            read_session_effort(agy_pid, agy_start, effort_dir=effort_dir)
+            if agy_pid is not None
+            else None
+        )
+        planner = (
+            str((override or {}).get("planner") or "").strip()
+            or read_orchestrator_role("planner", settings_path)
+        )
+        executor = (
+            str((override or {}).get("executor") or "").strip()
+            or read_orchestrator_role("executor", settings_path)
+        )
         labels = [x for x in (compact_model_label(m) for m in (planner, executor) if m) if x]
         if labels:
             name = f"Orchestrator ({'/'.join(labels)})"
         if not effort:
-            planner_effort = _extract_effort(planner)
-            executor_effort = _extract_effort(executor)
-            if planner and executor:
+            planner_effort = (
+                str((override or {}).get("plannerEffort") or "").strip().lower()
+                or _extract_effort(planner)
+            )
+            executor_effort = (
+                str((override or {}).get("executorEffort") or "").strip().lower()
+                or _extract_effort(executor)
+            )
+            if (planner or planner_effort) and (executor or executor_effort):
                 effort = f"{planner_effort or 'high'}/{executor_effort or 'medium'}"
-            elif planner:
+            elif planner or planner_effort:
                 effort = planner_effort or "high"
-            elif executor:
+            elif executor or executor_effort:
                 effort = executor_effort or "medium"
             else:
                 effort = read_orchestrator_effort(name, settings_path=settings_path)
@@ -815,7 +863,11 @@ def main() -> None:
         payload = {}
 
     bridge_counts = sync_session_bridge(payload)
-    agy_proc = find_agy_process()
+    agy_proc: tuple[int, int | None] | None = find_agy_process()
+    if agy_proc is None:
+        kitty = capture_kitty_env()
+        if kitty:
+            agy_proc = find_existing_bridge_for_window(kitty[1], kitty[0])
 
     width = max(40, int(payload.get("terminal_width") or 100) - 2)
     cwd = payload.get("cwd") or (payload.get("workspace") or {}).get("current_dir") or os.getcwd()
@@ -872,7 +924,11 @@ def main() -> None:
     prefix_parts = [p for p in (vim_str, mode_str) if p]
     prefix_str = " ".join(prefix_parts)
 
-    model_seg = format_model(payload.get("model"))
+    model_seg = format_model(
+        payload.get("model"),
+        agy_pid=agy_proc[0] if agy_proc is not None else None,
+        agy_start=agy_proc[1] if agy_proc is not None else None,
+    )
     ctx = payload.get("context_window")
 
     # Compute exact bar length so the gap before model_seg is always 2 spaces

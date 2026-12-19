@@ -28,6 +28,9 @@ SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
 BADGES_DIR = Path(
     os.environ.get("HYPERAGY_BADGES_DIR") or (Path.home() / ".cache" / "hyperagy" / "badges")
 )
+EFFORT_DIR = Path(
+    os.environ.get("HYPERAGY_EFFORT_DIR") or (Path.home() / ".cache" / "hyperagy" / "effort")
+)
 _REAP_INTERVAL_S = 2.0
 _CLOSE_RECHECK_DELAY_S = 0.5
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -317,6 +320,46 @@ def reap_stale_badges(badges_dir: Path | None = None) -> int:
     return removed
 
 
+def reap_stale_effort(effort_dir: Path | None = None) -> int:
+    """Prune per-PID effort override files belonging to dead or PID-reused agy sessions."""
+    base_dir = effort_dir or EFFORT_DIR
+    if not base_dir.exists():
+        return 0
+    removed = 0
+    for p in base_dir.glob("*.json"):
+        if p.name.startswith("."):
+            continue
+        try:
+            pid = int(p.stem)
+        except ValueError:
+            continue
+        if pid <= 1 or not is_pid_alive(pid):
+            p.unlink(missing_ok=True)
+            removed += 1
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except Exception:
+            p.unlink(missing_ok=True)
+            removed += 1
+            continue
+        if not isinstance(data, dict) or data.get("pid") != pid:
+            p.unlink(missing_ok=True)
+            removed += 1
+            continue
+        info = read_proc_info(pid)
+        if info is not None:
+            stored_start = data.get("startTime")
+            if info[0] != "agy" or (
+                stored_start is not None and stored_start != info[3]
+            ):
+                p.unlink(missing_ok=True)
+                removed += 1
+    return removed
+
+
 def nudge_agy_statusline(pid: int) -> bool:
     """Send SIGWINCH to a live agy process so it re-runs its statusLine script."""
     if pid <= 1:
@@ -548,6 +591,7 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
                 sig_map.pop(win_id, None)
         cleanup_closed_window(kitty_pid, win_id)
         reap_stale_badges()
+        reap_stale_effort()
         sync_tab_titles(boss, kitty_pid)
         _refresh_active_window_if_focused(boss, kitty_pid, force=False)
         if add_timer is not None:
@@ -555,6 +599,7 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
                 try:
                     cleanup_closed_window(kitty_pid, win_id)
                     reap_stale_badges()
+                    reap_stale_effort()
                     sync_tab_titles(boss, kitty_pid)
                     _refresh_active_window_if_focused(boss, kitty_pid, force=False)
                 except Exception:
@@ -583,6 +628,7 @@ def on_title_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
 
 def on_load(boss: Any, data: dict[str, Any]) -> None:
     try:
+        reap_stale_effort()
         sync_tab_titles(boss, os.getpid())
         if getattr(boss, "_hyperagy_bridge_timer_armed", False) or add_timer is None:
             return
@@ -592,6 +638,7 @@ def on_load(boss: Any, data: dict[str, Any]) -> None:
             try:
                 reap_stale_sessions()
                 reap_stale_badges()
+                reap_stale_effort()
                 kitty_pid = os.getpid()
                 sync_tab_titles(boss, kitty_pid)
                 active = getattr(boss, "active_window", None)

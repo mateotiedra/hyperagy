@@ -1266,6 +1266,49 @@ class TestGenericStatusBadges(unittest.TestCase):
             self.assertFalse(reused_agy_diff_start.exists())
             self.assertTrue((live_agy / "b.json").exists())
 
+    def test_reap_stale_effort_cleans_dead_reused_and_corrupt_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            effort_dir = Path(tmp) / "effort"
+            effort_dir.mkdir(parents=True)
+
+            dead_file = effort_dir / "9101.json"
+            reused_non_agy = effort_dir / "9102.json"
+            reused_agy_diff_start = effort_dir / "9103.json"
+            corrupt_file = effort_dir / "9104.json"
+            live_file = effort_dir / "9105.json"
+            dotfile = effort_dir / ".settings_baseline.json"
+
+            dead_file.write_text(json.dumps({"pid": 9101, "startTime": 10}))
+            reused_non_agy.write_text(json.dumps({"pid": 9102, "startTime": 10}))
+            reused_agy_diff_start.write_text(json.dumps({"pid": 9103, "startTime": 10}))
+            corrupt_file.write_text("{corrupt")
+            live_file.write_text(json.dumps({"pid": 9105, "startTime": 999}))
+            dotfile.write_text(json.dumps({"leases": {}}))
+
+            def fake_alive(pid: int) -> bool:
+                return pid != 9101
+
+            def fake_proc(pid: int):
+                if pid == 9102:
+                    return ("zsh", "S", 1, 10)
+                if pid in (9103, 9105):
+                    return ("agy", "S", 1, 999)
+                return None
+
+            with (
+                patch.object(watcher_mod, "is_pid_alive", side_effect=fake_alive),
+                patch.object(watcher_mod, "read_proc_info", side_effect=fake_proc),
+            ):
+                removed = watcher_mod.reap_stale_effort(effort_dir)
+
+            self.assertEqual(removed, 4)
+            self.assertFalse(dead_file.exists())
+            self.assertFalse(reused_non_agy.exists())
+            self.assertFalse(reused_agy_diff_start.exists())
+            self.assertFalse(corrupt_file.exists())
+            self.assertTrue(live_file.exists())
+            self.assertTrue(dotfile.exists())
+
 
 class _FakeWin:
     def __init__(self, win_id: int, *, destroyed: bool = False) -> None:

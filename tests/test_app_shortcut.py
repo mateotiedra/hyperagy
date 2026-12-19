@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import types
@@ -41,6 +42,33 @@ app_shortcut = _load_module("app_shortcut", "kitty/app_shortcut.py")
 effort_overlay = _load_module("effort_overlay", "kitty/effort_overlay.py")
 model_overlay = _load_module("model_overlay", "kitty/model_overlay.py")
 statusline = _load_module("statusline", "agy/statusline.py")
+
+_MODULE_TMPDIR: tempfile.TemporaryDirectory[str] | None = None
+_MODULE_ENV_PATCHER: Any | None = None
+
+
+def setUpModule() -> None:
+    global _MODULE_TMPDIR, _MODULE_ENV_PATCHER
+    _MODULE_TMPDIR = tempfile.TemporaryDirectory()
+    tmp = Path(_MODULE_TMPDIR.name)
+    _MODULE_ENV_PATCHER = patch.dict(
+        os.environ,
+        {
+            "HYPERAGY_SETTINGS_PATH": str(tmp / "settings.json"),
+            "HYPERAGY_EFFORT_DIR": str(tmp / "effort"),
+        },
+    )
+    _MODULE_ENV_PATCHER.start()
+
+
+def tearDownModule() -> None:
+    global _MODULE_TMPDIR, _MODULE_ENV_PATCHER
+    if _MODULE_ENV_PATCHER is not None:
+        _MODULE_ENV_PATCHER.stop()
+        _MODULE_ENV_PATCHER = None
+    if _MODULE_TMPDIR is not None:
+        _MODULE_TMPDIR.cleanup()
+        _MODULE_TMPDIR = None
 
 
 class TestAgyPromptParsing(unittest.TestCase):
@@ -2389,6 +2417,671 @@ class TestPromptClearingAndModelSelection(unittest.TestCase):
         self.assertEqual(win.keys.count("escape"), 2)
         self.assertEqual(win.pasted, [draft])
         self.assertNotIn(win.id, getattr(boss, "_app_shortcut_stashes", {}))
+
+
+class TestSessionOnlyEffortSwitch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.settings_path = self.root / "settings.json"
+        self.effort_dir = self.root / "effort"
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "HYPERAGY_SETTINGS_PATH": str(self.settings_path),
+                "HYPERAGY_EFFORT_DIR": str(self.effort_dir),
+            },
+        )
+        self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+
+    @staticmethod
+    def _kitty_stubs(timers: list[object]) -> dict[str, types.ModuleType]:
+        def fake_add_timer(cb, *_args, **_kwargs):
+            timers.append(cb)
+            return len(timers)
+
+        fast_data_types = types.ModuleType("kitty.fast_data_types")
+        fast_data_types.add_timer = fake_add_timer
+        fast_data_types.remove_timer = lambda *_args, **_kwargs: None
+        kitty_pkg = types.ModuleType("kitty")
+        kitty_pkg.fast_data_types = fast_data_types
+        return {"kitty": kitty_pkg, "kitty.fast_data_types": fast_data_types}
+
+    @staticmethod
+    def _make_prompt(draft_lines: list[str], footer: str = "") -> str:
+        body = "\n".join(["> " + draft_lines[0]] + ["  " + ln for ln in draft_lines[1:]]) if draft_lines else ">"
+        lines = [
+            "──────────────────────────────────────────────────────────────────────────────────────",
+            body,
+            "──────────────────────────────────────────────────────────────────────────────────────",
+        ]
+        if footer:
+            lines.append(footer)
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _make_window(win_id: int, screens: list[str], pid: int, on_key=None, on_write=None):
+        class DummyChild:
+            def __init__(self, child_pid: int) -> None:
+                self.foreground_processes = [{"cmdline": ["agy"], "pid": child_pid}]
+
+        class DummyWindow:
+            def __init__(self) -> None:
+                self.id = win_id
+                self.destroyed = False
+                self.child = DummyChild(pid)
+                self.screens = screens
+                self.screen_idx = 0
+                self.written: list[object] = []
+                self.keys: list[str] = []
+                self.pasted: list[str] = []
+
+            def as_text(self, as_ansi: bool = False) -> str:
+                return self.screens[self.screen_idx]
+
+            def write_to_child(self, data: object) -> None:
+                self.written.append(data)
+                if on_write is not None:
+                    on_write(data)
+
+            def send_key(self, key: str) -> None:
+                self.keys.append(key)
+                if on_key is not None:
+                    on_key(key)
+
+            def paste_text(self, text: str) -> None:
+                self.pasted.append(text)
+
+        return DummyWindow()
+
+    def test_standalone_effort_restores_settings_with_and_without_draft(self) -> None:
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        initial = {
+            "model": "Gemini Neon (High)",
+            "colorScheme": "terminal",
+            "permissions": {"allow": ["x"]},
+        }
+        self.settings_path.write_text(json.dumps(initial), encoding="utf-8")
+        os.chmod(self.settings_path, 0o600)
+
+        timers: list[object] = []
+        clock = {"t": 10.0}
+
+        def mutate_settings(payload: dict) -> None:
+            self.settings_path.write_text(json.dumps(payload), encoding="utf-8")
+            st = self.settings_path.stat()
+            os.utime(self.settings_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: clock["t"]),
+        ):
+            # Case A: No draft
+            boss = DummyBoss()
+            win = self._make_window(11, [self._make_prompt([])], pid=4201)
+            boss.window_id_map[win.id] = win
+
+            app_shortcut._apply_standalone_effort(
+                boss,
+                win,
+                {"agy"},
+                "shift+tab",
+                "medium",
+                settings_path=self.settings_path,
+                effort_dir=self.effort_dir,
+            )
+            self.assertEqual(win.written, ["/effort medium"])
+            self.assertEqual(win.keys, ["enter"])
+
+            # Simulate agy persisting /effort medium to settings.json
+            mutate_settings({**initial, "model": "Gemini Neon (Medium)"})
+            restore_cb = timers[-1]
+            clock["t"] = 10.1
+            restore_cb(len(timers))
+
+            restored = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(restored, initial)
+            self.assertEqual(stat.S_IMODE(self.settings_path.stat().st_mode), 0o600)
+            self.assertFalse((self.effort_dir / ".settings_baseline.json").exists())
+
+            # Case B: With draft
+            timers.clear()
+            boss2 = DummyBoss()
+            draft = "keep standalone draft"
+            win2 = self._make_window(
+                12,
+                [self._make_prompt([draft]), self._make_prompt([])],
+                pid=4202,
+            )
+            boss2.window_id_map[win2.id] = win2
+
+            app_shortcut._apply_standalone_effort(
+                boss2,
+                win2,
+                {"agy"},
+                "shift+tab",
+                "low",
+                settings_path=self.settings_path,
+                effort_dir=self.effort_dir,
+            )
+            stash_cb = timers[-1]
+            win2.screen_idx = 1
+            clock["t"] = 10.2
+            stash_cb(1)
+            self.assertEqual(win2.written, ["/effort low"])
+
+            mutate_settings({**initial, "model": "Gemini Neon (Low)"})
+            clock["t"] = 10.8
+            stash_cb(1)  # _INSTANT_CMD_GRACE_S elapsed -> pastes draft
+            self.assertEqual(win2.pasted, [draft])
+
+            restore_cb2 = timers[-1]
+            clock["t"] = 10.9
+            restore_cb2(len(timers))
+            self.assertEqual(json.loads(self.settings_path.read_text(encoding="utf-8")), initial)
+            self.assertFalse((self.effort_dir / ".settings_baseline.json").exists())
+
+    def test_orchestrator_effort_restores_settings_writes_per_pid_and_nudges(self) -> None:
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        initial = {
+            "model": "Orchestrator (Neon)",
+            "orchestrator": {
+                "planner": "Gemini Neon (High)",
+                "executor": "Gemini Hydrogen (High)",
+            },
+            "verbosity": "low",
+        }
+        self.settings_path.write_text(json.dumps(initial), encoding="utf-8")
+
+        prompt_empty = self._make_prompt([])
+        picker_orch = (
+            "Switch Model\n"
+            "  Search:\n"
+            "> Orchestrator (current)\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        planner_high = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        planner_med = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        exec_model = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "▸ Executor   ◂ [Gemini 4 Hydrogen] ▸ 1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        exec_high = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+        exec_med = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+            "Keyboard: ↑/↓ Navigate  ←/→ Executor  tab Next Field  enter Select  esc Go Back\n"
+        )
+
+        screens = [
+            prompt_empty,
+            picker_orch,
+            planner_high,
+            planner_med,
+            exec_model,
+            exec_high,
+            exec_med,
+            prompt_empty,
+        ]
+        saw_commit = {"count": 0}
+
+        def on_key(key: str) -> None:
+            if key == "enter":
+                saw_commit["count"] += 1
+                if saw_commit["count"] == 2:
+                    mutated = {
+                        "model": "Orchestrator (Neon)",
+                        "orchestrator": {
+                            "planner": "Gemini Neon (Medium)",
+                            "executor": "Gemini Hydrogen (Medium)",
+                        },
+                        "verbosity": "low",
+                    }
+                    self.settings_path.write_text(json.dumps(mutated), encoding="utf-8")
+                    st = self.settings_path.stat()
+                    os.utime(self.settings_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        timers: list[object] = []
+        boss = DummyBoss()
+        win = self._make_window(21, screens, pid=5101, on_key=on_key)
+        boss.window_id_map[win.id] = win
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut, "_read_proc_starttime", return_value=777001),
+            patch.object(app_shortcut, "_nudge_agy_statusline", return_value=True) as nudge_mock,
+        ):
+            app_shortcut._apply_orchestrator_effort(
+                boss,
+                win,
+                {"agy"},
+                "shift+tab",
+                "medium",
+                "medium",
+                settings_path=self.settings_path,
+                effort_dir=self.effort_dir,
+                model_name="Orchestrator (Neon/Hydrogen)",
+            )
+            cb = timers[-1]
+            for idx in range(1, len(screens)):
+                win.screen_idx = idx
+                cb(1)
+
+            nudge_mock.assert_called_once_with(5101)
+
+        self.assertEqual(json.loads(self.settings_path.read_text(encoding="utf-8")), initial)
+        self.assertFalse((self.effort_dir / ".settings_baseline.json").exists())
+
+        per_pid = json.loads((self.effort_dir / "5101.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            per_pid,
+            {
+                "pid": 5101,
+                "startTime": 777001,
+                "planner": "Gemini Neon (Medium)",
+                "executor": "Gemini Hydrogen (Medium)",
+                "plannerEffort": "medium",
+                "executorEffort": "medium",
+            },
+        )
+
+        rendered_5101 = statusline.ANSI_RE.sub(
+            "",
+            statusline.format_model(
+                {"display_name": "Orchestrator (Neon)"},
+                settings_path=self.settings_path,
+                agy_pid=5101,
+                agy_start=777001,
+                effort_dir=self.effort_dir,
+            ),
+        )
+        rendered_5102 = statusline.ANSI_RE.sub(
+            "",
+            statusline.format_model(
+                {"display_name": "Orchestrator (Neon)"},
+                settings_path=self.settings_path,
+                agy_pid=5102,
+                agy_start=888002,
+                effort_dir=self.effort_dir,
+            ),
+        )
+        self.assertEqual(rendered_5101, "Orchestrator (Neon/Hydrogen) (medium/medium)")
+        self.assertEqual(rendered_5102, "Orchestrator (Neon/Hydrogen) (high/high)")
+
+    def test_overlapping_switches_preserve_baseline_and_isolate_pids(self) -> None:
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        initial = {
+            "model": "Orchestrator (Neon)",
+            "orchestrator": {
+                "planner": "Gemini Neon (High)",
+                "executor": "Gemini Hydrogen (High)",
+            },
+        }
+        self.settings_path.write_text(json.dumps(initial), encoding="utf-8")
+
+        prompt_empty = self._make_prompt([])
+        picker_high = (
+            "Switch Model\n"
+            "  Search:\n"
+            "> Orchestrator (current)\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        p_high = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        p_med = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        p_low = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort   ◂   ◉───────○───────○───────○   ▸   [low]\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        exec_model_med = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "▸ Executor   ◂ [Gemini 4 Hydrogen] ▸ 1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        exec_high_med = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+        )
+        exec_med = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ●━━━━━━━◉───────○───────○       medium\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━◉───────○───────○   ▸   [medium]\n"
+        )
+        exec_model_low = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ◉───────○───────○───────○       low\n"
+            "▸ Executor   ◂ [Gemini 4 Hydrogen] ▸ 1 of 3     Effort       ●━━━━━━━●━━━━━━━◉───────○       high\n"
+        )
+        exec_high_low = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ◉───────○───────○───────○       low\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ●━━━━━━━●━━━━━━━◉───────○   ▸   [high]\n"
+        )
+        exec_low = (
+            "Switch Model\n"
+            "  Planner      Gemini 4 Neon         1 of 3     Effort       ◉───────○───────○───────○       low\n"
+            "  Executor     Gemini 4 Hydrogen     1 of 3     Effort   ◂   ◉───────○───────○───────○   ▸   [low]\n"
+        )
+
+        screens1 = [prompt_empty, picker_high, p_high, p_med, exec_model_med, exec_high_med, exec_med, prompt_empty]
+        screens2 = [prompt_empty, picker_high, p_high, p_med, p_low, exec_model_low, exec_high_low, exec_low, prompt_empty]
+
+        commits1 = {"n": 0}
+        commits2 = {"n": 0}
+
+        def make_commit_hook(counter: dict[str, int], planner_val: str, exec_val: str):
+            def _on_key(key: str) -> None:
+                if key == "enter":
+                    counter["n"] += 1
+                    if counter["n"] == 2:
+                        self.settings_path.write_text(
+                            json.dumps(
+                                {
+                                    "model": "Orchestrator (Neon)",
+                                    "orchestrator": {"planner": planner_val, "executor": exec_val},
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        st = self.settings_path.stat()
+                        os.utime(self.settings_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            return _on_key
+
+        timers: list[object] = []
+        boss = DummyBoss()
+        win1 = self._make_window(31, screens1, pid=6101, on_key=make_commit_hook(commits1, "Gemini Neon (Medium)", "Gemini Hydrogen (Medium)"))
+        win2 = self._make_window(32, screens2, pid=6102, on_key=make_commit_hook(commits2, "Gemini Neon (Low)", "Gemini Hydrogen (Low)"))
+        boss.window_id_map[win1.id] = win1
+        boss.window_id_map[win2.id] = win2
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut, "_read_proc_starttime", side_effect=lambda p: 1001 if p == 6101 else 1002),
+            patch.object(app_shortcut, "_nudge_agy_statusline", return_value=True),
+        ):
+            app_shortcut._apply_orchestrator_effort(
+                boss, win1, {"agy"}, "shift+tab", "medium", "medium",
+                settings_path=self.settings_path, effort_dir=self.effort_dir,
+            )
+            cb1 = timers[-1]
+            app_shortcut._apply_orchestrator_effort(
+                boss, win2, {"agy"}, "shift+tab", "low", "low",
+                settings_path=self.settings_path, effort_dir=self.effort_dir,
+            )
+            cb2 = timers[-1]
+
+            # Finish win1 while win2 is still active -> settings.json must NOT restore yet
+            for idx in range(1, len(screens1)):
+                win1.screen_idx = idx
+                cb1(1)
+            self.assertTrue((self.effort_dir / ".settings_baseline.json").exists())
+            mid_settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(mid_settings["orchestrator"]["planner"], "Gemini Neon (Medium)")
+
+            # Finish win2 -> now settings.json restores to High/High and both PIDs have their own effort
+            for idx in range(1, len(screens2)):
+                win2.screen_idx = idx
+                cb2(2)
+
+        self.assertFalse((self.effort_dir / ".settings_baseline.json").exists())
+        self.assertEqual(json.loads(self.settings_path.read_text(encoding="utf-8")), initial)
+        self.assertEqual(
+            json.loads((self.effort_dir / "6101.json").read_text(encoding="utf-8"))["plannerEffort"],
+            "medium",
+        )
+        self.assertEqual(
+            json.loads((self.effort_dir / "6102.json").read_text(encoding="utf-8"))["plannerEffort"],
+            "low",
+        )
+
+    def test_abort_escape_corrupt_and_symlink_safety(self) -> None:
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        # (a) Escape/timeout in Orchestrator picker releases lease cleanly with no per-PID write
+        initial = {
+            "model": "Orchestrator (Neon)",
+            "orchestrator": {"planner": "Gemini Neon (High)", "executor": "Gemini Hydrogen (High)"},
+        }
+        self.settings_path.write_text(json.dumps(initial), encoding="utf-8")
+        no_match = "Switch Model\n  Search: Orchestrator\n  No models match\nKeyboard: esc Clear search\n"
+        cleared = "Switch Model\n  Search:\n> Gemini 4 Neon\nKeyboard: esc Go Back\n"
+        screens = [self._make_prompt([]), "Switch Model\n  Search:\n", no_match, no_match, cleared, self._make_prompt([])]
+        timers: list[object] = []
+        times = iter([50.0, 50.06, 50.12, 51.40, 51.46, 51.52])
+        boss = DummyBoss()
+        win = self._make_window(41, screens, pid=7001)
+        boss.window_id_map[win.id] = win
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            app_shortcut._apply_orchestrator_effort(
+                boss, win, {"agy"}, "shift+tab", "medium",
+                settings_path=self.settings_path, effort_dir=self.effort_dir,
+            )
+            cb = timers[-1]
+            for idx in range(1, len(screens)):
+                win.screen_idx = idx
+                cb(1)
+
+        self.assertFalse((self.effort_dir / ".settings_baseline.json").exists())
+        self.assertFalse((self.effort_dir / "7001.json").exists())
+        self.assertEqual(json.loads(self.settings_path.read_text(encoding="utf-8")), initial)
+
+        # (b) Corrupt settings.json fails open without overwriting it
+        corrupt_path = self.root / "corrupt_settings.json"
+        corrupt_raw = "{not valid json"
+        corrupt_path.write_text(corrupt_raw, encoding="utf-8")
+        lease = app_shortcut._acquire_settings_effort_lease(
+            42, 7002, settings_path=corrupt_path, effort_dir=self.effort_dir
+        )
+        self.assertIsNone(lease)
+        self.assertEqual(corrupt_path.read_text(encoding="utf-8"), corrupt_raw)
+
+        # (c) Symlinked settings.json restores through symlink without replacing it
+        real_settings = self.root / "real_settings.json"
+        link_settings = self.root / "link_settings.json"
+        real_settings.write_text(json.dumps({"model": "Gemini Neon (High)"}), encoding="utf-8")
+        link_settings.symlink_to(real_settings)
+        lease_sym = app_shortcut._acquire_settings_effort_lease(
+            43, 7003, settings_path=link_settings, effort_dir=self.effort_dir
+        )
+        self.assertIsNotNone(lease_sym)
+        real_settings.write_text(json.dumps({"model": "Gemini Neon (Medium)"}), encoding="utf-8")
+        app_shortcut._release_settings_effort_lease(
+            lease_sym, restore=True, settings_path=link_settings, effort_dir=self.effort_dir
+        )
+        self.assertTrue(link_settings.is_symlink())
+        self.assertEqual(json.loads(real_settings.read_text(encoding="utf-8")), {"model": "Gemini Neon (High)"})
+
+    def test_manual_ctrl_m_model_clears_session_effort_only_when_settings_change(self) -> None:
+        class DummyBoss:
+            def __init__(self) -> None:
+                self.window_id_map: dict[int, object] = {}
+
+        self.settings_path.write_text(json.dumps({"model": "Orchestrator (Neon)"}), encoding="utf-8")
+        self.effort_dir.mkdir(parents=True, exist_ok=True)
+        this_pid_file = self.effort_dir / "7101.json"
+        other_pid_file = self.effort_dir / "7102.json"
+        this_pid_file.write_text(json.dumps({"pid": 7101, "startTime": 500, "plannerEffort": "medium"}), encoding="utf-8")
+        other_pid_file.write_text(json.dumps({"pid": 7102, "startTime": 600, "plannerEffort": "low"}), encoding="utf-8")
+
+        picker_screen = "Switch Model\n  Search:\n> Orchestrator\n"
+        timers: list[object] = []
+
+        with (
+            patch.dict(sys.modules, self._kitty_stubs(timers)),
+            patch.object(app_shortcut, "_matches_foreground_app", return_value=True),
+            patch.object(app_shortcut, "_read_proc_starttime", return_value=500),
+            patch.object(app_shortcut, "_nudge_agy_statusline", return_value=True) as nudge_mock,
+        ):
+            # Case A: Esc cancel (no draft) -> settings unchanged -> keeps 7101.json and 7102.json
+            boss = DummyBoss()
+            win = self._make_window(51, [self._make_prompt([]), picker_screen, self._make_prompt([])], pid=7101)
+            boss.window_id_map[win.id] = win
+            app_shortcut._run_stash_cmd(boss, win, {"agy"}, "ctrl+m", "/model")
+            cb = timers[-1]
+            win.screen_idx = 1
+            cb(1)
+            win.screen_idx = 2
+            cb(1)
+            self.assertTrue(this_pid_file.exists())
+            self.assertTrue(other_pid_file.exists())
+            nudge_mock.assert_not_called()
+
+            # Case B: Confirmed /model change (no draft) -> clears 7101.json only
+            timers.clear()
+            boss2 = DummyBoss()
+            win2 = self._make_window(52, [self._make_prompt([]), picker_screen, self._make_prompt([])], pid=7101)
+            boss2.window_id_map[win2.id] = win2
+            app_shortcut._run_stash_cmd(boss2, win2, {"agy"}, "ctrl+m", "/model")
+            cb2 = timers[-1]
+            win2.screen_idx = 1
+            cb2(1)
+            self.settings_path.write_text(json.dumps({"model": "Gemini 4 Neon"}), encoding="utf-8")
+            st = self.settings_path.stat()
+            os.utime(self.settings_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            win2.screen_idx = 2
+            cb2(1)
+            self.assertFalse(this_pid_file.exists())
+            self.assertTrue(other_pid_file.exists())
+            nudge_mock.assert_called_once_with(7101)
+
+            # Case C: Confirmed /model change (with draft) -> restores draft and clears 7101.json
+            this_pid_file.write_text(json.dumps({"pid": 7101, "startTime": 500, "plannerEffort": "medium"}), encoding="utf-8")
+            nudge_mock.reset_mock()
+            timers.clear()
+            boss3 = DummyBoss()
+            draft = "keep my prompt"
+            win3 = self._make_window(
+                53,
+                [self._make_prompt([draft]), self._make_prompt([]), picker_screen, self._make_prompt([])],
+                pid=7101,
+            )
+            boss3.window_id_map[win3.id] = win3
+            app_shortcut._run_stash_cmd(boss3, win3, {"agy"}, "ctrl+m", "/model")
+            cb3 = timers[-1]
+            win3.screen_idx = 1
+            cb3(1)
+            win3.screen_idx = 2
+            cb3(1)
+            self.settings_path.write_text(json.dumps({"model": "Orchestrator (Neon)", "orchestrator": {"planner": "Gemini Neon (Low)"}}), encoding="utf-8")
+            st2 = self.settings_path.stat()
+            os.utime(self.settings_path, ns=(st2.st_atime_ns, st2.st_mtime_ns + 1_000_000))
+            win3.screen_idx = 3
+            cb3(1)
+            self.assertEqual(win3.pasted, [draft])
+            self.assertFalse(this_pid_file.exists())
+            self.assertTrue(other_pid_file.exists())
+            nudge_mock.assert_called_once_with(7101)
+
+    def test_statusline_format_model_per_pid_override_and_start_time_guard(self) -> None:
+        self.settings_path.write_text(
+            json.dumps(
+                {
+                    "model": "Orchestrator (Neon)",
+                    "orchestrator": {
+                        "planner": "Gemini Neon (High)",
+                        "executor": "Gemini Hydrogen (High)",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.effort_dir.mkdir(parents=True, exist_ok=True)
+        (self.effort_dir / "8201.json").write_text(
+            json.dumps(
+                {
+                    "pid": 8201,
+                    "startTime": 444,
+                    "planner": "Gemini Neon (Low)",
+                    "executor": "Gemini Hydrogen (Medium)",
+                    "plannerEffort": "low",
+                    "executorEffort": "medium",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        matched = statusline.ANSI_RE.sub(
+            "",
+            statusline.format_model(
+                {"display_name": "Orchestrator (Neon)"},
+                settings_path=self.settings_path,
+                agy_pid=8201,
+                agy_start=444,
+                effort_dir=self.effort_dir,
+            ),
+        )
+        self.assertEqual(matched, "Orchestrator (Neon/Hydrogen) (low/medium)")
+
+        reused_pid = statusline.ANSI_RE.sub(
+            "",
+            statusline.format_model(
+                {"display_name": "Orchestrator (Neon)"},
+                settings_path=self.settings_path,
+                agy_pid=8201,
+                agy_start=999,
+                effort_dir=self.effort_dir,
+            ),
+        )
+        self.assertEqual(reused_pid, "Orchestrator (Neon/Hydrogen) (high/high)")
+
+        standalone = statusline.ANSI_RE.sub(
+            "",
+            statusline.format_model(
+                {"display_name": "Gemini 4 Neon (Medium)", "effort": "medium"},
+                settings_path=self.settings_path,
+                agy_pid=8201,
+                agy_start=444,
+                effort_dir=self.effort_dir,
+            ),
+        )
+        self.assertEqual(standalone, "Gemini 4 Neon (medium)")
 
 
 if __name__ == "__main__":
