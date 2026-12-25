@@ -311,22 +311,7 @@ def _parse_agy_status(screen_text: str) -> dict[str, str]:
 
 
 def _effort_levels_for_model(model_name: str, current_effort: str) -> list[str]:
-    target = model_name
-    if _is_orchestrator_model(model_name):
-        m = re.search(r"\(([^)]+)\)\s*$", model_name.strip())
-        if m:
-            target = m.group(1).split("/", 1)[0].strip()
-    lower = target.lower()
-    if any(tok in lower for tok in ("neon", "helium", "hydrogen")):
-        levels = ["low", "medium", "high", "xhigh"]
-    else:
-        levels = ["low", "medium", "high"]
-
-    cur = current_effort.lower()
-    if cur in _EFFORT_ORDER and cur not in levels:
-        levels.append(cur)
-        levels.sort(key=lambda lv: _EFFORT_ORDER.index(lv))
-    return levels
+    return ["medium", "high"]
 
 
 def _next_effort(

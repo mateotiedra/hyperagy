@@ -16,7 +16,7 @@ _RESET = "\033[0m"
 def render_effort_line(levels: list[str], idx: int, *, ansi: bool = True) -> str:
     """Render a single-line effort slider matching agy's /model Effort bar."""
     if not levels:
-        levels = ["low", "medium", "high"]
+        levels = ["medium", "high"]
     idx = max(0, min(len(levels) - 1, idx))
 
     filled = "●━━━━━━━" * idx
@@ -47,7 +47,7 @@ def main(args: list[str]) -> dict[str, str] | None:
         use_alternate_screen = True
 
         def __init__(self, levels: list[str], initial_idx: int) -> None:
-            self.levels = levels or ["low", "medium", "high"]
+            self.levels = levels or ["medium", "high"]
             self.idx = max(0, min(len(self.levels) - 1, initial_idx))
             self.chosen: str | None = None
 
@@ -103,7 +103,7 @@ def main(args: list[str]) -> dict[str, str] | None:
     levels = (
         [x.strip().lower() for x in args[1].split(",") if x.strip()]
         if len(args) > 1
-        else ["low", "medium", "high", "xhigh"]
+        else ["medium", "high"]
     )
     try:
         initial_idx = int(args[2]) if len(args) > 2 else 0
