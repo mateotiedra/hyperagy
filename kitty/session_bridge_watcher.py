@@ -16,13 +16,20 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 from typing import Any, Iterator
 
 try:
-    from kitty.fast_data_types import add_timer
+    from kitty.fast_data_types import add_timer, patch_color_profiles
 except ImportError:  # pragma: no cover - allows importing outside Kitty in unit tests
     add_timer = None  # type: ignore[assignment]
+    patch_color_profiles = None  # type: ignore[assignment]
+
+try:
+    from kitty.colors import parse_colors
+except ImportError:  # pragma: no cover - allows importing outside Kitty in unit tests
+    parse_colors = None  # type: ignore[assignment]
 
 SESSIONS_DIR = Path.home() / ".omp" / "agent" / "session-bridge"
 BADGES_DIR = Path(
@@ -31,9 +38,17 @@ BADGES_DIR = Path(
 EFFORT_DIR = Path(
     os.environ.get("HYPERAGY_EFFORT_DIR") or (Path.home() / ".cache" / "hyperagy" / "effort")
 )
+AGY_THEME_PATH = Path(
+    os.environ.get("HYPERAGY_AGY_THEME")
+    or (Path.home() / ".config" / "kitty" / "kitty-themes" / "agy-sakura.conf")
+)
 _REAP_INTERVAL_S = 2.0
 _CLOSE_RECHECK_DELAY_S = 0.5
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6})$")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_CMD_PREFIXES = frozenset({"command", "exec", "env"})
+_AGY_THEME_CACHE: dict[str, tuple[int, dict[str, int | None], tuple[Any, ...]]] = {}
 
 
 def read_proc_info(pid: int) -> tuple[str, str, int, int] | None:
@@ -569,6 +584,167 @@ def sync_tab_titles(
     return updated
 
 
+def _parse_theme_fallback(path: Path) -> tuple[dict[str, int | None], tuple[Any, ...]]:
+    colors: dict[str, int | None] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        key, value = parts
+        match = _HEX_COLOR_RE.match(value.strip())
+        if match:
+            colors[key] = int(match.group(1), 16)
+    return colors, ()
+
+
+def _load_agy_theme(
+    theme_path: Path | None = None,
+) -> tuple[int, dict[str, int | None], tuple[Any, ...]] | None:
+    path = theme_path or AGY_THEME_PATH
+    try:
+        if not path.is_file():
+            return None
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    cache_key = str(path)
+    cached = _AGY_THEME_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached
+    try:
+        if parse_colors is not None:
+            colors, tbc = parse_colors([cache_key])
+        else:
+            colors, tbc = _parse_theme_fallback(path)
+    except Exception:
+        return None
+    if not colors:
+        return None
+    entry = (mtime_ns, dict(colors), tuple(tbc))
+    _AGY_THEME_CACHE[cache_key] = entry
+    return entry
+
+
+def _cmdline_is_agy(cmdline: Any) -> bool:
+    tokens: list[str]
+    if isinstance(cmdline, (list, tuple)):
+        tokens = [str(part) for part in cmdline if part]
+    elif isinstance(cmdline, str):
+        try:
+            tokens = shlex.split(cmdline)
+        except ValueError:
+            tokens = cmdline.split()
+    else:
+        return False
+    for token in tokens:
+        if _ENV_ASSIGN_RE.match(token) or token in _CMD_PREFIXES:
+            continue
+        return os.path.basename(token) == "agy"
+    return False
+
+
+def _window_runs_agy(window: Any) -> bool:
+    if window is None or getattr(window, "destroyed", False):
+        return False
+    child = getattr(window, "child", None)
+    if child is None:
+        return False
+    if _cmdline_is_agy(getattr(child, "cmdline", None)):
+        return True
+    for proc in getattr(child, "foreground_processes", ()) or ():
+        if isinstance(proc, dict) and _cmdline_is_agy(proc.get("cmdline")):
+            return True
+    return False
+
+
+def _get_themed_windows(boss: Any) -> dict[int, tuple[int, tuple[str, ...]]]:
+    themed = getattr(boss, "_hyperagy_agy_themed_wins", None)
+    if not isinstance(themed, dict):
+        themed = {}
+        boss._hyperagy_agy_themed_wins = themed
+    return themed
+
+
+def sync_agy_window_theme(
+    boss: Any,
+    window: Any,
+    *,
+    force_agy: bool | None = None,
+    theme_path: Path | None = None,
+) -> bool:
+    """Apply or restore the scoped agy theme on a single Kitty window without affecting others."""
+    if boss is None or window is None or getattr(window, "destroyed", False):
+        return False
+    win_id = getattr(window, "id", None)
+    if not isinstance(win_id, int) or isinstance(win_id, bool):
+        return False
+    profile = getattr(getattr(window, "screen", None), "color_profile", None)
+    if profile is None or patch_color_profiles is None:
+        return False
+
+    themed = _get_themed_windows(boss)
+    is_agy = force_agy if force_agy is not None else _window_runs_agy(window)
+
+    if is_agy:
+        loaded = _load_agy_theme(theme_path)
+        if loaded is None:
+            return False
+        mtime_ns, colors, tbc = loaded
+        existing = themed.get(win_id)
+        if existing is not None and existing[0] == mtime_ns:
+            return False
+        patch_color_profiles(colors, tbc, (profile,), False)
+        refresh = getattr(window, "refresh", None)
+        if callable(refresh):
+            refresh()
+        themed[win_id] = (mtime_ns, tuple(colors.keys()))
+        return True
+
+    if win_id not in themed:
+        return False
+    _mtime_ns, applied_keys = themed.pop(win_id)
+    startup = getattr(boss, "color_settings_at_startup", None)
+    if isinstance(startup, dict):
+        restore_spec = {
+            key: (None if value is None else int(value))
+            for key, value in startup.items()
+            if key in applied_keys
+        }
+        if restore_spec:
+            patch_color_profiles(restore_spec, (), (profile,), False)
+            refresh = getattr(window, "refresh", None)
+            if callable(refresh):
+                refresh()
+    return True
+
+
+def sync_all_agy_window_themes(
+    boss: Any,
+    *,
+    theme_path: Path | None = None,
+) -> int:
+    """Sync per-window agy theme across all live Kitty windows and prune closed IDs."""
+    if boss is None:
+        return 0
+    themed = _get_themed_windows(boss)
+    live_ids: set[int] = set()
+    updated = 0
+    for window in getattr(boss, "all_windows", ()) or ():
+        if window is None or getattr(window, "destroyed", False):
+            continue
+        win_id = getattr(window, "id", None)
+        if isinstance(win_id, int) and not isinstance(win_id, bool):
+            live_ids.add(win_id)
+        if sync_agy_window_theme(boss, window, theme_path=theme_path):
+            updated += 1
+    for stale_id in [wid for wid in themed if wid not in live_ids]:
+        themed.pop(stale_id, None)
+    return updated
+
+
 def on_focus_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
     try:
         if data.get("focused") is True:
@@ -576,6 +752,7 @@ def on_focus_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
             acknowledge_window_completion(kitty_pid, window.id)
             reap_stale_sessions()
             sync_tab_titles(boss, kitty_pid)
+            sync_agy_window_theme(boss, window)
             maybe_refresh_window_statusline(boss, kitty_pid, window.id, force=True)
     except Exception:
         pass
@@ -589,6 +766,9 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
             sig_map = getattr(boss, "_hyperagy_bridge_last_sig_by_win", None)
             if isinstance(sig_map, dict):
                 sig_map.pop(win_id, None)
+            themed = getattr(boss, "_hyperagy_agy_themed_wins", None)
+            if isinstance(themed, dict):
+                themed.pop(win_id, None)
         cleanup_closed_window(kitty_pid, win_id)
         reap_stale_badges()
         reap_stale_effort()
@@ -622,6 +802,17 @@ def on_title_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
     try:
         reap_stale_sessions()
         sync_tab_titles(boss, os.getpid())
+        sync_agy_window_theme(boss, window)
+    except Exception:
+        pass
+
+
+def on_cmd_startstop(boss: Any, window: Any, data: dict[str, Any]) -> None:
+    try:
+        if data.get("is_start") is True and _cmdline_is_agy(data.get("cmdline")):
+            sync_agy_window_theme(boss, window, force_agy=True)
+        elif data.get("is_start") is False:
+            sync_agy_window_theme(boss, window)
     except Exception:
         pass
 
@@ -630,6 +821,7 @@ def on_load(boss: Any, data: dict[str, Any]) -> None:
     try:
         reap_stale_effort()
         sync_tab_titles(boss, os.getpid())
+        sync_all_agy_window_themes(boss)
         if getattr(boss, "_hyperagy_bridge_timer_armed", False) or add_timer is None:
             return
         boss._hyperagy_bridge_timer_armed = True
@@ -641,6 +833,7 @@ def on_load(boss: Any, data: dict[str, Any]) -> None:
                 reap_stale_effort()
                 kitty_pid = os.getpid()
                 sync_tab_titles(boss, kitty_pid)
+                sync_all_agy_window_themes(boss)
                 active = getattr(boss, "active_window", None)
                 if (
                     active is not None

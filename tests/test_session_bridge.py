@@ -1553,5 +1553,248 @@ class TestKittyTabTitleSync(unittest.TestCase):
             sync_mock.assert_called_once_with(boss, 4444)
 
 
+class TestWatcherAgyThemeSync(unittest.TestCase):
+    def _make_theme_window(
+        self,
+        win_id: int,
+        *,
+        cmdline: list[str] | None = None,
+        foreground_processes: list[dict[str, object]] | None = None,
+        destroyed: bool = False,
+    ):
+        profile = object()
+        screen = type("Screen", (), {"color_profile": profile})()
+        child = type(
+            "Child",
+            (),
+            {
+                "cmdline": cmdline or ["/usr/bin/zsh"],
+                "foreground_processes": foreground_processes or [],
+            },
+        )()
+        refresh_calls: list[bool] = []
+
+        def refresh() -> None:
+            refresh_calls.append(True)
+
+        win = type(
+            "ThemeWin",
+            (),
+            {
+                "id": win_id,
+                "screen": screen,
+                "child": child,
+                "destroyed": destroyed,
+                "refresh": staticmethod(refresh),
+                "_refresh_calls": refresh_calls,
+            },
+        )()
+        return win
+
+    def _make_boss(self, windows: list[object]):
+        startup = {
+            "color1": 0x9B7CB6,
+            "color2": 0xA58BB8,
+            "color3": 0x8D63AB,
+        }
+        return type(
+            "ThemeBoss",
+            (),
+            {
+                "all_windows": windows,
+                "color_settings_at_startup": startup,
+            },
+        )()
+
+    def test_applies_theme_for_shell_and_direct_agy_launches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            theme = Path(tmp) / "agy-sakura.conf"
+            theme.write_text("# comment\ncolor1 #D9779B\ncolor2 #8CD69F\n", encoding="utf-8")
+
+            w_shell = self._make_theme_window(
+                1,
+                cmdline=["/usr/bin/zsh"],
+                foreground_processes=[{"cmdline": ["agy", "--model", "x"]}],
+            )
+            w_direct = self._make_theme_window(
+                2,
+                cmdline=["/home/daap/.local/bin/agy"],
+                foreground_processes=[],
+            )
+            w_plain = self._make_theme_window(
+                3,
+                cmdline=["/usr/bin/zsh"],
+                foreground_processes=[{"cmdline": ["ls"]}],
+            )
+            boss = self._make_boss([w_shell, w_direct, w_plain])
+            patches: list[tuple[dict, tuple, tuple, bool]] = []
+
+            def fake_patch(spec, tbc, profiles, configured=False):
+                patches.append((dict(spec), tuple(tbc), tuple(profiles), configured))
+
+            with (
+                patch.object(watcher_mod, "AGY_THEME_PATH", theme),
+                patch.object(watcher_mod, "parse_colors", None),
+                patch.object(watcher_mod, "patch_color_profiles", side_effect=fake_patch),
+                patch.dict(watcher_mod._AGY_THEME_CACHE, {}, clear=True),
+            ):
+                updated = watcher_mod.sync_all_agy_window_themes(boss)
+
+            self.assertEqual(updated, 2)
+            self.assertEqual(len(patches), 2)
+            expected_colors = {"color1": 0xD9779B, "color2": 0x8CD69F}
+            self.assertEqual(patches[0], (expected_colors, (), (w_shell.screen.color_profile,), False))
+            self.assertEqual(patches[1], (expected_colors, (), (w_direct.screen.color_profile,), False))
+            self.assertEqual(len(w_shell._refresh_calls), 1)
+            self.assertEqual(len(w_direct._refresh_calls), 1)
+            self.assertEqual(len(w_plain._refresh_calls), 0)
+
+    def test_restores_only_exited_agy_window_without_touching_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            theme = Path(tmp) / "agy-sakura.conf"
+            theme.write_text("color1 #D9779B\ncolor2 #8CD69F\n", encoding="utf-8")
+
+            w_one = self._make_theme_window(
+                1,
+                foreground_processes=[{"cmdline": ["agy"]}],
+            )
+            w_two = self._make_theme_window(
+                2,
+                foreground_processes=[{"cmdline": ["agy"]}],
+            )
+            boss = self._make_boss([w_one, w_two])
+            patches: list[tuple[dict, tuple, tuple, bool]] = []
+
+            def fake_patch(spec, tbc, profiles, configured=False):
+                patches.append((dict(spec), tuple(tbc), tuple(profiles), configured))
+
+            with (
+                patch.object(watcher_mod, "AGY_THEME_PATH", theme),
+                patch.object(watcher_mod, "parse_colors", None),
+                patch.object(watcher_mod, "patch_color_profiles", side_effect=fake_patch),
+                patch.dict(watcher_mod._AGY_THEME_CACHE, {}, clear=True),
+            ):
+                watcher_mod.sync_all_agy_window_themes(boss)
+                patches.clear()
+
+                # First agy exits; second stays running.
+                w_one.child.foreground_processes = []
+                updated = watcher_mod.sync_all_agy_window_themes(boss)
+
+            self.assertEqual(updated, 1)
+            self.assertEqual(len(patches), 1)
+            self.assertEqual(
+                patches[0],
+                (
+                    {"color1": 0x9B7CB6, "color2": 0xA58BB8},
+                    (),
+                    (w_one.screen.color_profile,),
+                    False,
+                ),
+            )
+            self.assertNotIn(1, boss._hyperagy_agy_themed_wins)
+            self.assertIn(2, boss._hyperagy_agy_themed_wins)
+
+    def test_on_cmd_startstop_applies_immediately_and_restores_on_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            theme = Path(tmp) / "agy-sakura.conf"
+            theme.write_text("color1 #D9779B\n", encoding="utf-8")
+
+            win = self._make_theme_window(10, cmdline=["/usr/bin/zsh"])
+            boss = self._make_boss([win])
+            patches: list[tuple[dict, tuple, tuple, bool]] = []
+
+            def fake_patch(spec, tbc, profiles, configured=False):
+                patches.append((dict(spec), tuple(tbc), tuple(profiles), configured))
+
+            with (
+                patch.object(watcher_mod, "AGY_THEME_PATH", theme),
+                patch.object(watcher_mod, "parse_colors", None),
+                patch.object(watcher_mod, "patch_color_profiles", side_effect=fake_patch),
+                patch.dict(watcher_mod._AGY_THEME_CACHE, {}, clear=True),
+            ):
+                watcher_mod.on_cmd_startstop(
+                    boss,
+                    win,
+                    {"is_start": True, "cmdline": "FOO=1 command agy --resume abc"},
+                )
+                self.assertEqual(len(patches), 1)
+                self.assertEqual(patches[0][0], {"color1": 0xD9779B})
+                self.assertIn(10, boss._hyperagy_agy_themed_wins)
+
+                watcher_mod.on_cmd_startstop(
+                    boss,
+                    win,
+                    {"is_start": False, "cmdline": "agy --resume abc"},
+                )
+                self.assertEqual(len(patches), 2)
+                self.assertEqual(patches[1][0], {"color1": 0x9B7CB6})
+                self.assertNotIn(10, boss._hyperagy_agy_themed_wins)
+
+    def test_on_close_cleans_up_only_closed_window_tracking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            w_one = self._make_theme_window(1, foreground_processes=[{"cmdline": ["agy"]}])
+            w_two = self._make_theme_window(2, foreground_processes=[{"cmdline": ["agy"]}])
+            boss = self._make_boss([w_one, w_two])
+            boss._hyperagy_agy_themed_wins = {1: (100, ("color1",)), 2: (100, ("color1",))}
+
+            with (
+                patch.object(watcher_mod, "SESSIONS_DIR", tmp_dir),
+                patch.object(watcher_mod, "BADGES_DIR", tmp_dir / "badges"),
+                patch.object(watcher_mod, "EFFORT_DIR", tmp_dir / "effort"),
+                patch.object(watcher_mod, "add_timer", None),
+            ):
+                watcher_mod.on_close(boss, w_one, {})
+
+            self.assertNotIn(1, boss._hyperagy_agy_themed_wins)
+            self.assertIn(2, boss._hyperagy_agy_themed_wins)
+
+    def test_missing_theme_file_is_graceful_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist.conf"
+            win = self._make_theme_window(1, cmdline=["agy"])
+            boss = self._make_boss([win])
+            patches: list[object] = []
+
+            with (
+                patch.object(watcher_mod, "AGY_THEME_PATH", missing),
+                patch.object(watcher_mod, "patch_color_profiles", side_effect=lambda *a: patches.append(a)),
+                patch.dict(watcher_mod._AGY_THEME_CACHE, {}, clear=True),
+            ):
+                self.assertFalse(watcher_mod.sync_agy_window_theme(boss, win))
+                self.assertEqual(patches, [])
+
+    def test_hot_reloads_theme_when_mtime_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            theme = Path(tmp) / "agy-sakura.conf"
+            theme.write_text("color1 #D9779B\n", encoding="utf-8")
+            os.utime(theme, ns=(1_000_000_000, 1_000_000_000))
+
+            win = self._make_theme_window(1, cmdline=["agy"])
+            boss = self._make_boss([win])
+            patches: list[dict] = []
+
+            def fake_patch(spec, _tbc, _profiles, _configured=False):
+                patches.append(dict(spec))
+
+            with (
+                patch.object(watcher_mod, "AGY_THEME_PATH", theme),
+                patch.object(watcher_mod, "parse_colors", None),
+                patch.object(watcher_mod, "patch_color_profiles", side_effect=fake_patch),
+                patch.dict(watcher_mod._AGY_THEME_CACHE, {}, clear=True),
+            ):
+                self.assertTrue(watcher_mod.sync_agy_window_theme(boss, win))
+                # Unchanged mtime is a no-op
+                self.assertFalse(watcher_mod.sync_agy_window_theme(boss, win))
+                self.assertEqual(len(patches), 1)
+
+                # Updated file with newer mtime reloads and reapplies
+                theme.write_text("color1 #112233\n", encoding="utf-8")
+                os.utime(theme, ns=(2_000_000_000, 2_000_000_000))
+                self.assertTrue(watcher_mod.sync_agy_window_theme(boss, win))
+                self.assertEqual(patches, [{"color1": 0xD9779B}, {"color1": 0x112233}])
+
+
 if __name__ == "__main__":
     unittest.main()
