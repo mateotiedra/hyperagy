@@ -4,7 +4,7 @@ Usage in kitty.conf:
     map <key> kitten app_shortcut.py <apps> <fallback_key> <mode> [payload...]
 
 Arguments:
-    apps          Comma-separated foreground executable names (e.g. `agy`, `agy,omp`).
+    apps          Comma-separated foreground executable names (e.g. `agy`, `agy,copilot`).
     fallback_key  Key to forward when none of `apps` is in the foreground (e.g. `ctrl+p`).
     mode          One of:
                     - `cmd`:              inject payload text followed by Enter
@@ -2307,6 +2307,155 @@ def _foreground_app_pid(window: Any, apps: set[str]) -> int | None:
     return None
 
 
+def _foreground_app_name(window: Any, apps: set[str]) -> str | None:
+    child = getattr(window, "child", None)
+    procs = getattr(child, "foreground_processes", None) or ()
+    for proc in procs:
+        cmdline = proc.get("cmdline") or []
+        if cmdline:
+            name = os.path.basename(cmdline[0])
+            if name in apps:
+                return name
+    return None
+
+
+def _run_copilot_command(window: Any, command: str) -> None:
+    """Run a slash command while keeping Copilot's native draft stash available."""
+    window.send_key("ctrl+s")
+    window.write_to_child(command)
+    window.send_key("enter")
+
+
+def _toggle_copilot_pin(window: Any) -> bool:
+    pid = _foreground_app_pid(window, {"copilot"})
+    if pid is None:
+        return False
+    bridge_path = Path.home() / ".omp" / "agent" / "session-bridge" / f"{pid}.json"
+    try:
+        bridge = json.loads(bridge_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    session_id = bridge.get("sessionId") if isinstance(bridge, dict) else None
+    if not isinstance(session_id, str) or not session_id.strip():
+        return False
+
+    copilot_home = Path(os.environ.get("COPILOT_HOME") or (Path.home() / ".copilot"))
+    pins_path = copilot_home / "hyperagy-pins.json"
+    lock_path = pins_path.with_suffix(".json.lock")
+    pins_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                pins = json.loads(pins_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pins = []
+            if not isinstance(pins, list) or any(not isinstance(item, str) for item in pins):
+                return False
+            pin_set = {item.strip() for item in pins if item.strip()}
+            if session_id in pin_set:
+                pin_set.remove(session_id)
+            else:
+                pin_set.add(session_id)
+            tmp_path = pins_path.with_name(f".{pins_path.name}.{os.getpid()}.tmp")
+            tmp_path.write_text(
+                json.dumps(sorted(pin_set), indent=2) + "\n", encoding="utf-8"
+            )
+            os.replace(tmp_path, pins_path)
+            return True
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _build_worktree_launch_args(
+    cwd: str, path_env: str, cli_bin: str, source_window_id: int
+) -> list[str]:
+    return [
+        "--type=tab",
+        f"--source-window=id:{source_window_id}",
+        f"--cwd={cwd}",
+        f"--env=PATH={path_env}",
+        "--",
+        cli_bin,
+    ]
+
+
+def _run_copilot_worktree(
+    boss: Any, window: Any, apps: set[str], fallback_key: str
+) -> None:
+    overlays = _boss_store(boss, "_app_shortcut_worktree_overlays")
+    window_id = window.id
+    existing_overlay_id = overlays.get(window_id)
+    if existing_overlay_id is not None:
+        overlay_win = boss.window_id_map.get(existing_overlay_id)
+        if overlay_win is not None and not overlay_win.destroyed:
+            return
+        overlays.pop(window_id, None)
+
+    cwd, path_env = _foreground_app_context(window, apps)
+
+    def on_overlay_done(data: Any, target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_worktree_overlays").pop(target_wid, None)
+        if not isinstance(data, dict) or data.get("action") != "launch":
+            return
+        target_cwd = str(data.get("cwd") or "")
+        if not target_cwd:
+            return
+        launch_path = str(data.get("path_env") or path_env or os.environ.get("PATH", ""))
+        cli_bin = str(data.get("agy_bin") or "copilot")
+        _schedule_launch(
+            b, _build_worktree_launch_args(target_cwd, launch_path, cli_bin, target_wid)
+        )
+
+    def on_overlay_removed(target_wid: int, b: Any) -> None:
+        _boss_store(b, "_app_shortcut_worktree_overlays").pop(target_wid, None)
+
+    overlay_win = boss.run_kitten_with_metadata(
+        "worktree_overlay.py",
+        args=[cwd, path_env, "copilot"],
+        window=window,
+        custom_callback=on_overlay_done,
+        action_on_removal=on_overlay_removed,
+    )
+    if overlay_win is not None:
+        overlays[window_id] = overlay_win.id
+
+
+def _handle_copilot_shortcut(
+    boss: Any,
+    window: Any,
+    apps: set[str],
+    fallback_key: str,
+    mode: str,
+    payload: list[str],
+) -> None:
+    if mode == "agy-stash":
+        window.send_key("ctrl+s")
+    elif mode == "agy-worktree":
+        _run_copilot_worktree(boss, window, apps, fallback_key)
+    elif mode == "agy-pin":
+        if not _toggle_copilot_pin(window):
+            window.send_key(fallback_key)
+    elif mode == "agy-resume":
+        _run_copilot_command(window, "/resume")
+    elif mode == "agy-mode":
+        _run_copilot_command(window, "/plan")
+    elif mode in ("agy-cycle-model", "agy-cycle-effort"):
+        _run_copilot_command(window, "/model")
+    elif mode == "agy-send-with-model" and payload:
+        parts = [part.strip() for part in " ".join(payload).split("|")]
+        if len(parts) >= 3 and parts[2]:
+            window.send_key("ctrl+s")
+            window.write_to_child("|".join(parts[2:]))
+            window.send_key("enter")
+    elif mode == "stash-cmd" and payload:
+        _run_copilot_command(window, " ".join(payload))
+    elif mode == "prepend-cmd" and payload:
+        _run_copilot_command(window, " ".join(payload))
+    else:
+        window.send_key(fallback_key)
+
+
 def _build_overlay_launch_args(
     script_path: str,
     extra_args: list[str],
@@ -2577,6 +2726,10 @@ def handle_result(
 
     if not _matches_foreground_app(window, apps):
         window.send_key(fallback_key)
+        return
+
+    if _foreground_app_name(window, apps) == "copilot":
+        _handle_copilot_shortcut(boss, window, apps, fallback_key, mode, payload)
         return
 
     if mode == "cmd" and payload:
